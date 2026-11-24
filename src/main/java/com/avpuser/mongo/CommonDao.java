@@ -585,10 +585,27 @@ public class CommonDao<T extends DbEntity> {
      * @return list of result documents
      */
     public List<org.bson.Document> runAggregation(List<Bson> pipeline) {
-        String details = "pipeline=" + pipeline;
-        return executeMeasuredQuery("runAggregation", details, () ->
-                database.getCollection(getCollectionName()).aggregate(pipeline)
-                        .into(new ArrayList<>()));
+        return runAggregation(pipeline, null);
+    }
+
+    /**
+     * Runs an aggregation pipeline and returns raw documents.
+     * When {@code maxTimeMs} is non-null and &gt; 0, applies MongoDB {@code maxTimeMS}
+     * to this aggregation only (other callers of {@link #runAggregation(List)} are unchanged).
+     *
+     * @param pipeline  aggregation pipeline stages
+     * @param maxTimeMs optional server-side time limit in milliseconds; null or &lt;= 0 means no limit
+     * @return list of result documents
+     */
+    public List<org.bson.Document> runAggregation(List<Bson> pipeline, Long maxTimeMs) {
+        String details = "pipeline=" + pipeline + ", maxTimeMs=" + maxTimeMs;
+        return executeMeasuredQuery("runAggregation", details, () -> {
+            var iterable = database.getCollection(getCollectionName()).aggregate(pipeline);
+            if (maxTimeMs != null && maxTimeMs > 0) {
+                iterable = iterable.maxTime(maxTimeMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
+            return iterable.into(new ArrayList<>());
+        });
     }
 
 }

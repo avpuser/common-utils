@@ -171,4 +171,12 @@ public abstract class CommonManager<T extends DbEntity> {
         return dao.runAggregation(pipeline);
     }
 
+    /**
+     * Aggregation with optional {@code maxTimeMS}. Null / non-positive {@code maxTimeMs} means no limit
+     * (same as {@link #runAggregation(List)}).
+     */
+    public List<org.bson.Document> runAggregation(List<Bson> pipeline, Long maxTimeMs) {
+        return dao.runAggregation(pipeline, maxTimeMs);
+    }
+
 }
