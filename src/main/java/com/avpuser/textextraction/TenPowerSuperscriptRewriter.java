@@ -20,6 +20,16 @@ final class TenPowerSuperscriptRewriter {
     private static final float BASE_Y_TOLERANCE_RATIO = 0.15f;
     private static final float BASE_FS_TOLERANCE_RATIO = 0.15f;
 
+    /**
+     * Written instead of {@code ^} for a power restored from raised glyphs, so the page-level footnote pass
+     * ({@link #demoteFootnoteTenPowers}) can tell it from a {@code ^} typed in the source PDF ("10^5"), which
+     * is never changed. {@link #finishRestoredPowers} turns it into {@code ^} before the text leaves the stripper.
+     * U+FDD0 is a Unicode noncharacter, reserved for program-internal use and never real text (unlike control
+     * characters, which broken ToUnicode maps do produce).
+     */
+    static final char RESTORED_POWER_MARK = '\uFDD0';
+    static final String RESTORED_TEN_POWER = "10" + RESTORED_POWER_MARK;
+
     private TenPowerSuperscriptRewriter() {
     }
 
@@ -142,7 +152,7 @@ final class TenPowerSuperscriptRewriter {
             }
             return expEnd - start;
         }
-        out.append("10^");
+        out.append(RESTORED_TEN_POWER);
         for (int j = expStart; j < expEnd; j++) {
             out.append(primaryChar(positions.get(j)));
         }
@@ -278,6 +288,87 @@ final class TenPowerSuperscriptRewriter {
 
     private static float averageY(TextPosition a, TextPosition b) {
         return (a.getYDirAdj() + b.getYDirAdj()) / 2f;
+    }
+
+    // ---------- page-level disambiguation: power of ten vs. footnote marker ----------
+
+    private static final java.util.regex.Pattern TEN_POWER =
+            java.util.regex.Pattern.compile("(?<![0-9.,])10([\\^" + RESTORED_POWER_MARK + "])([+\\-−]?[0-9]+)");
+    /** Characters that make a following {@code 10^N} a power: multiplication signs and comparisons. */
+    private static final String POWER_PREFIX_CHARS = "×xхX*·⋅<>≤≥~";
+    /** Count units that follow a power of ten (microbiology, PCR, cell counts); "/" covers "/л", "/мкл", "/мл". */
+    private static final List<String> POWER_SUFFIXES = List.of(
+            "/", "кое", "cfu", "коп", "copies", "гэ", "ge/", "клет", "cells", "кл/");
+
+    /** Text after footnote disambiguation and how many raised markers were demoted. */
+    record Disambiguated(String text, int demoted) {
+    }
+
+    /**
+     * A raised single digit after a bare {@code 10} is ambiguous: {@code ×10⁹/л} is a power, while a result
+     * {@code 10²} with footnote 2 ("метод ВЭЖХ") is the value 10. The geometric detector cannot tell them
+     * apart, so the decision is taken on the line: a restored power (marked {@link #RESTORED_POWER_MARK})
+     * stays a power only with power context — a single-digit exponent preceded by ×/x/*, a comparison sign
+     * or "до", followed by a count unit ("/л", "КОЕ", "копий"…), or a line with another {@code 10^N}
+     * (e.g. "10^6 КОЕ/мл < 10^5"). Otherwise it is written as {@code "10 N"}, the same separated form as
+     * other raised footnotes. Multi-digit and signed exponents ({@code 10^12}, {@code 10^-3}) are never
+     * footnotes, and a {@code ^} written in the source PDF is never touched. Restored marks are left in
+     * the result; call {@link #finishRestoredPowers} afterwards.
+     */
+    static Disambiguated demoteFootnoteTenPowers(String text) {
+        if (text == null || text.indexOf(RESTORED_POWER_MARK) < 0) {
+            return new Disambiguated(text, 0);
+        }
+        String[] lines = text.split("\n", -1);
+        int demoted = 0;
+        for (int li = 0; li < lines.length; li++) {
+            String line = lines[li];
+            java.util.regex.Matcher m = TEN_POWER.matcher(line);
+            List<int[]> matches = new ArrayList<>();
+            while (m.find()) {
+                matches.add(new int[]{m.start(), m.end(), m.start(2), m.start(1)});
+            }
+            if (matches.size() != 1) {
+                continue;
+            }
+            int[] mt = matches.get(0);
+            if (line.charAt(mt[3]) != RESTORED_POWER_MARK) {
+                continue;
+            }
+            String exponent = line.substring(mt[2], mt[1]);
+            if (exponent.length() != 1 || !Character.isDigit(exponent.charAt(0))
+                    || hasPowerContext(line.substring(0, mt[0]), line.substring(mt[1]))) {
+                continue;
+            }
+            lines[li] = line.substring(0, mt[0]) + "10 " + exponent + line.substring(mt[1]);
+            demoted++;
+        }
+        return new Disambiguated(demoted == 0 ? text : String.join("\n", lines), demoted);
+    }
+
+    /** Final form of restored powers: {@link #RESTORED_POWER_MARK} → {@code ^}. */
+    static String finishRestoredPowers(String text) {
+        return text == null ? null : text.replace(RESTORED_POWER_MARK, '^');
+    }
+
+    private static boolean hasPowerContext(String before, String after) {
+        String b = before.stripTrailing();
+        if (!b.isEmpty()) {
+            if (POWER_PREFIX_CHARS.indexOf(b.charAt(b.length() - 1)) >= 0) {
+                return true;
+            }
+            String lower = b.toLowerCase(java.util.Locale.ROOT);
+            if (lower.endsWith("до") && (lower.length() == 2 || !Character.isLetter(lower.charAt(lower.length() - 3)))) {
+                return true;
+            }
+        }
+        String a = after.stripLeading().toLowerCase(java.util.Locale.ROOT);
+        for (String suffix : POWER_SUFFIXES) {
+            if (a.startsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     record Result(String text, List<TextPosition> pending) {

@@ -2,6 +2,7 @@ package com.avpuser.textextraction;
 
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.contentstream.PDFGraphicsStreamEngine;
+import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -11,6 +12,7 @@ import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import org.apache.pdfbox.pdmodel.font.PDFont;
 import org.apache.pdfbox.pdmodel.graphics.PDXObject;
 import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
+import org.apache.pdfbox.pdmodel.graphics.optionalcontent.PDOptionalContentProperties;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImage;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.text.PDFTextStripper;
@@ -176,12 +178,13 @@ public class PdfTextExtractor {
             int okPages = 0;
             int emptyPages = 0;
 
+            PDOptionalContentProperties ocProperties = document.getDocumentCatalog().getOCProperties();
+            List<String> pageDiagnostics = new ArrayList<>();
             for (int pageIndex = 1; pageIndex <= pageCount; pageIndex++) {
-                stripper.setStartPage(pageIndex);
-                stripper.setEndPage(pageIndex);
-                String pageText = stripper.getText(document);
                 PDPage page = document.getPage(pageIndex - 1);
-                PageContentStats stats = PageContentStats.analyze(page);
+                PageContentStats stats = PageContentStats.analyze(page, ocProperties);
+                String pageText = stripper.extractPage(document, pageIndex);
+                stats.unresolvedPrivateUseChars = stripper.unresolvedPrivateUseChars();
 
                 PageVerdict verdict = evaluatePage(pageText, page, stats);
                 int backwardJumps = stripper.backwardJumps();
@@ -203,9 +206,7 @@ public class PdfTextExtractor {
                                 positionSortedStripper = new TenPowerAwareTextStripper();
                                 positionSortedStripper.setSortByPosition(true);
                             }
-                            positionSortedStripper.setStartPage(pageIndex);
-                            positionSortedStripper.setEndPage(pageIndex);
-                            String sortedText = positionSortedStripper.getText(document);
+                            String sortedText = positionSortedStripper.extractPage(document, pageIndex);
                             PageVerdict sortedVerdict = evaluatePage(sortedText, page, stats);
                             if (sortedVerdict == PageVerdict.READABLE || sortedVerdict == PageVerdict.SPARSE_OK) {
                                 pageText = sortedText;
@@ -237,12 +238,21 @@ public class PdfTextExtractor {
                 }
                 pageReports.add(new PageReport(pageIndex, verdict, reason, nativeTextLength(pageText),
                         backwardJumps, overlappingTextRuns, sortedByPosition, pageText));
+                String diagnostics = pageDiagnostics(pageIndex, verdict, pageText, stats, stripper);
+                if (diagnostics != null) {
+                    pageDiagnostics.add(diagnostics);
+                }
             }
 
             logger.info(
                     "PDF text extraction summary: pages={}, okPages={}, emptyPages={}, badPages={}, badReasons={}, "
                             + "positionSortedPages={}",
                     pageCount, okPages, emptyPages, badPageNumbers, badReasons, sortedPageNumbers);
+            if (!pageDiagnostics.isEmpty()) {
+                // Frequency signals for PROD (no behaviour attached): scanner OCR layers, letterhead
+                // backgrounds, column-ordered streams, hidden/repaired text. No document text is logged.
+                logger.info("PDF text extraction diagnostics: {}", pageDiagnostics);
+            }
 
             if (!badPageNumbers.isEmpty()) {
                 logger.warn(
@@ -287,6 +297,12 @@ public class PdfTextExtractor {
         // Cyrillic decoded through a single-byte Latin code page (CP1251/KOI8 → Latin-1):
         // "Ãåìîãëîáèí" passes language detection restricted to RU/EN as "English".
         if (ReadableTextChecker.looksLikeLatin1Mojibake(pageText)) {
+            return PageVerdict.UNREADABLE;
+        }
+
+        // Private Use Area code points from a text font (not Symbol — those are restored exactly — and not
+        // an icon font): the real character (µ, ≤, a digit…) is unknown, even a few of them can change a unit.
+        if (stats.unresolvedPrivateUseChars > 0) {
             return PageVerdict.UNREADABLE;
         }
 
@@ -402,6 +418,9 @@ public class PdfTextExtractor {
             return String.format(Locale.ROOT, "latin1_mojibake_text(latin1LetterRatio=%.2f)",
                     ReadableTextChecker.latin1LetterRatio(pageText));
         }
+        if (stats.unresolvedPrivateUseChars > 0) {
+            return "private_use_characters(count=" + stats.unresolvedPrivateUseChars + ")";
+        }
         if (stats.hasFullPageRaster() && nativeTextLength(pageText) < MIN_NATIVE_TEXT_WITH_FULL_PAGE_RASTER) {
             return "short_native_text_with_full_page_raster";
         }
@@ -413,6 +432,57 @@ public class PdfTextExtractor {
             return "gibberish_or_undetectable_language";
         }
         return "low_quality_extracted_text";
+    }
+
+    /** "12,4", "< 41", "-2,3": a line holding only one number (column-ordered streams produce runs of them). */
+    private static final java.util.regex.Pattern NUMERIC_ONLY_LINE =
+            java.util.regex.Pattern.compile("^\\s*[<>≤≥]?\\s*[-−]?\\d+(?:[.,]\\d+)?\\s*$");
+    private static final int MIN_NUMERIC_ONLY_LINES_TO_LOG = 5;
+
+    /**
+     * Diagnostic line for one page, or null when nothing worth counting happened. Counters only, never text:
+     * <ul>
+     *     <li>B5 — scanner OCR layer: {@code fullPageRaster} with {@code invisibleGlyphs/glyphs};</li>
+     *     <li>A6 — letterhead background: {@code fullPageRaster} with visible glyphs and the verdict;</li>
+     *     <li>C07 — column-ordered stream: many lines holding a single number;</li>
+     *     <li>repairs done by the extractor (hidden text dropped, Symbol characters restored, footnotes).</li>
+     * </ul>
+     */
+    private static String pageDiagnostics(int pageIndex, PageVerdict verdict, String pageText, PageContentStats stats,
+                                          TenPowerAwareTextStripper stripper) {
+        int lines = 0;
+        int numericOnly = 0;
+        if (pageText != null) {
+            for (String line : pageText.split("\n")) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                lines++;
+                if (NUMERIC_ONLY_LINE.matcher(line).matches()) {
+                    numericOnly++;
+                }
+            }
+        }
+        boolean fullRaster = stats.hasFullPageRaster();
+        boolean columnSuspect = numericOnly >= MIN_NUMERIC_ONLY_LINES_TO_LOG && numericOnly * 10 >= lines * 3;
+        boolean repaired = stripper.droppedOutsideCropGlyphs() + stripper.droppedOptionalContentGlyphs()
+                + stripper.restoredSymbolChars() + stripper.demotedTenPowers()
+                + stats.unresolvedPrivateUseChars > 0;
+        boolean invisibleLeftover = stats.looksLikeInvisibleLeftover();
+        if (!fullRaster && !columnSuspect && !repaired && !invisibleLeftover) {
+            return null;
+        }
+        float cover = stats.pageArea <= 0f ? 0f
+                : Math.max(stats.maxImageDisplayArea, stats.unionSignificantImageArea) / stats.pageArea;
+        return String.format(Locale.ROOT,
+                "{page=%d, verdict=%s, glyphs=%d, invisibleGlyphs=%d, fullPageRaster=%s, rasterCover=%.2f, "
+                        + "textLength=%d, numericOnlyLines=%d/%d, droppedOutsideCrop=%d, droppedOptionalContent=%d, "
+                        + "invisibleLeftoverSuspect=%s, restoredSymbolChars=%d, unresolvedPrivateUse=%d, "
+                        + "demotedTenPowers=%d}",
+                pageIndex, verdict, stats.glyphCount, stats.invisibleGlyphCount, fullRaster, cover,
+                nativeTextLength(pageText), numericOnly, lines, stripper.droppedOutsideCropGlyphs(),
+                stripper.droppedOptionalContentGlyphs(), invisibleLeftover,
+                stripper.restoredSymbolChars(), stats.unresolvedPrivateUseChars, stripper.demotedTenPowers());
     }
 
     private static int contentStreamSize(PDPage page) throws IOException {
@@ -482,6 +552,10 @@ public class PdfTextExtractor {
         final FontGlyphStats worstUnmappedFont;
         /** Images actually painted on the page (classified lazily, only for blank-text pages). */
         final List<DrawnImage> drawnImages;
+        /** Glyphs drawn in an invisible render mode (included in {@link #glyphCount}). */
+        final int invisibleGlyphCount;
+        /** Private Use Area characters in the extracted text that could not be restored (set after extraction). */
+        int unresolvedPrivateUseChars;
         private boolean textLikeImageResolved;
         private DrawnImage textLikeImage;
 
@@ -489,7 +563,7 @@ public class PdfTextExtractor {
                                  float maxImageDisplayArea, float unionSignificantImageArea,
                                  float pageArea, int contentStreamBytes, long drawnFormContentBytes,
                                  float maxClippedImageArea, FontGlyphStats worstUnmappedFont,
-                                 List<DrawnImage> drawnImages) {
+                                 List<DrawnImage> drawnImages, int invisibleGlyphCount) {
             this.glyphCount = glyphCount;
             this.unmappedGlyphCount = unmappedGlyphCount;
             this.maxImageDisplayArea = maxImageDisplayArea;
@@ -500,13 +574,28 @@ public class PdfTextExtractor {
             this.maxClippedImageArea = maxClippedImageArea;
             this.worstUnmappedFont = worstUnmappedFont;
             this.drawnImages = drawnImages;
+            this.invisibleGlyphCount = invisibleGlyphCount;
+        }
+
+        /**
+         * Diagnostic only (B6): invisible text (render mode 3/7) on a page without images, as a minority of the
+         * glyphs — looks like a hidden leftover (old template values), but is indistinguishable from a search
+         * layer duplicating values drawn as outlines. Invisible text is therefore always kept; this flag only
+         * goes to the diagnostics log to measure how often it happens.
+         */
+        boolean looksLikeInvisibleLeftover() {
+            return invisibleGlyphCount > 0 && drawnImages.isEmpty() && invisibleGlyphCount * 2 <= glyphCount;
         }
 
         static PageContentStats analyze(PDPage page) throws IOException {
+            return analyze(page, null);
+        }
+
+        static PageContentStats analyze(PDPage page, PDOptionalContentProperties ocProperties) throws IOException {
             PDRectangle box = page.getCropBox() != null ? page.getCropBox() : page.getMediaBox();
             float pageArea = box == null ? 0f : Math.max(1f, box.getWidth() * box.getHeight());
             int contentStreamBytes = contentStreamSize(page);
-            ContentProbe probe = new ContentProbe(page, box, pageArea);
+            ContentProbe probe = new ContentProbe(page, box, pageArea, ocProperties);
             probe.processPage(page);
             return new PageContentStats(
                     probe.glyphCount,
@@ -518,7 +607,8 @@ public class PdfTextExtractor {
                     probe.drawnFormContentBytes,
                     probe.maxClippedImageArea,
                     worstUnmappedFont(probe.fontStats.values()),
-                    probe.drawnImages);
+                    probe.drawnImages,
+                    probe.invisibleGlyphCount);
         }
 
         private static FontGlyphStats worstUnmappedFont(Iterable<FontGlyphStats> fonts) {
@@ -703,17 +793,39 @@ public class PdfTextExtractor {
         /** Cached "provably decorative" decision for unmapped glyph codes, per font. */
         private final Map<Object, Map<Integer, Boolean>> decorativeGlyphs = new IdentityHashMap<>();
         private final List<DrawnImage> drawnImages = new ArrayList<>();
+        private final GlyphVisibility.OptionalContentTracker optionalContent;
+        private int invisibleGlyphCount;
 
-        private ContentProbe(PDPage page, PDRectangle pageBox, float pageArea) {
+        private ContentProbe(PDPage page, PDRectangle pageBox, float pageArea, PDOptionalContentProperties ocProperties) {
             super(page);
             this.pageBox = pageBox;
             this.pageArea = pageArea;
+            this.optionalContent = new GlyphVisibility.OptionalContentTracker(ocProperties);
+        }
+
+        @Override
+        public void beginMarkedContentSequence(COSName tag, COSDictionary properties) {
+            super.beginMarkedContentSequence(tag, properties);
+            optionalContent.begin(tag, properties);
+        }
+
+        @Override
+        public void endMarkedContentSequence() {
+            super.endMarkedContentSequence();
+            optionalContent.end();
         }
 
         @Override
         protected void showGlyph(Matrix textRenderingMatrix, PDFont font, int code, Vector displacement)
                 throws IOException {
+            // Never visible (switched-off layer, outside the crop box) ⇒ not page content; the stripper drops them too.
+            if (optionalContent.isHidden() || GlyphVisibility.isEntirelyOutside(textRenderingMatrix, displacement, pageBox)) {
+                return;
+            }
             glyphCount++;
+            if (GlyphVisibility.isInvisibleRenderingMode(getGraphicsState().getTextState().getRenderingMode())) {
+                invisibleGlyphCount++;
+            }
             boolean mapped = hasUsableUnicode(font, code);
             if (!mapped) {
                 unmappedGlyphCount++;
@@ -742,10 +854,20 @@ public class PdfTextExtractor {
                 if (unicode == null || unicode.isEmpty()) {
                     return false;
                 }
-                return !unicode.codePoints().allMatch(cp -> cp == 0xFFFD);
+                if (unicode.codePoints().allMatch(cp -> cp == 0xFFFD)) {
+                    return false;
+                }
+                // A painted glyph whose Unicode is only a space / NUL / control character: the ink (a digit of
+                // a result) silently disappears from the text. Real space glyphs have no outline and stay mapped.
+                return !(isBlankUnicode(unicode) && UnmappedGlyphClassifier.hasInk(font, code));
             } catch (Exception e) {
                 return false;
             }
+        }
+
+        private static boolean isBlankUnicode(String unicode) {
+            return unicode.codePoints().allMatch(cp -> Character.isWhitespace(cp) || Character.isISOControl(cp)
+                    || Character.getType(cp) == Character.FORMAT || cp == 0x00A0 || cp == 0x2007 || cp == 0x202F);
         }
 
         @Override
@@ -893,6 +1015,16 @@ public class PdfTextExtractor {
         private char previousWrittenChar;
         private char lastWrittenChar;
 
+        private GlyphVisibility.OptionalContentTracker optionalContent = new GlyphVisibility.OptionalContentTracker(null);
+        private int droppedOutsideCropGlyphs;
+        private int droppedOptionalContentGlyphs;
+        /** PUA code points seen on the page from Symbol fonts (restorable) and from other text fonts. */
+        private final java.util.Set<Integer> symbolPrivateUse = new java.util.HashSet<>();
+        private final java.util.Set<Integer> otherPrivateUse = new java.util.HashSet<>();
+        private int restoredSymbolChars;
+        private int unresolvedPrivateUseChars;
+        private int demotedTenPowers;
+
         TenPowerAwareTextStripper() throws IOException {
             super();
         }
@@ -901,8 +1033,103 @@ public class PdfTextExtractor {
             return backwardJumps;
         }
 
+        int droppedOutsideCropGlyphs() {
+            return droppedOutsideCropGlyphs;
+        }
+
+        int droppedOptionalContentGlyphs() {
+            return droppedOptionalContentGlyphs;
+        }
+
+        int restoredSymbolChars() {
+            return restoredSymbolChars;
+        }
+
+        int unresolvedPrivateUseChars() {
+            return unresolvedPrivateUseChars;
+        }
+
+        int demotedTenPowers() {
+            return demotedTenPowers;
+        }
+
+        /**
+         * Text of one page as stored in {@code fileContent}: PDFBox extraction of visible glyphs, then
+         * Symbol-font PUA characters restored and footnote markers after a bare "10" separated.
+         */
+        String extractPage(PDDocument document, int pageIndex) throws IOException {
+            setStartPage(pageIndex);
+            setEndPage(pageIndex);
+            String text = getText(document);
+            text = restoreSymbolCharacters(text);
+            TenPowerSuperscriptRewriter.Disambiguated d = TenPowerSuperscriptRewriter.demoteFootnoteTenPowers(text);
+            demotedTenPowers = d.demoted();
+            return TenPowerSuperscriptRewriter.finishRestoredPowers(d.text());
+        }
+
+        private String restoreSymbolCharacters(String text) {
+            restoredSymbolChars = 0;
+            unresolvedPrivateUseChars = 0;
+            if (symbolPrivateUse.isEmpty() && otherPrivateUse.isEmpty()) {
+                return text;
+            }
+            StringBuilder out = new StringBuilder(text.length());
+            text.codePoints().forEach(cp -> {
+                if (!SymbolFontCharacters.isPrivateUse(cp)) {
+                    out.appendCodePoint(cp);
+                    return;
+                }
+                // Exact only when this code point came from Symbol fonts alone on the page.
+                String restored = symbolPrivateUse.contains(cp) && !otherPrivateUse.contains(cp)
+                        ? SymbolFontCharacters.toUnicode(cp) : null;
+                if (restored != null) {
+                    out.append(restored);
+                    restoredSymbolChars++;
+                } else {
+                    out.appendCodePoint(cp);
+                    if (otherPrivateUse.contains(cp) || symbolPrivateUse.contains(cp)) {
+                        unresolvedPrivateUseChars++;
+                    }
+                }
+            });
+            return out.toString();
+        }
+
+        @Override
+        protected void showGlyph(Matrix textRenderingMatrix, PDFont font, int code, Vector displacement)
+                throws IOException {
+            if (optionalContent.isHidden()) {
+                droppedOptionalContentGlyphs++;
+                return;
+            }
+            PDPage page = getCurrentPage();
+            if (page != null && GlyphVisibility.isEntirelyOutside(textRenderingMatrix, displacement, page.getCropBox())) {
+                droppedOutsideCropGlyphs++;
+                return;
+            }
+            super.showGlyph(textRenderingMatrix, font, code, displacement);
+        }
+
+        @Override
+        public void beginMarkedContentSequence(COSName tag, COSDictionary properties) {
+            super.beginMarkedContentSequence(tag, properties);
+            optionalContent.begin(tag, properties);
+        }
+
+        @Override
+        public void endMarkedContentSequence() {
+            super.endMarkedContentSequence();
+            optionalContent.end();
+        }
+
         @Override
         protected void startPage(PDPage page) throws IOException {
+            optionalContent = new GlyphVisibility.OptionalContentTracker(
+                    document == null ? null : document.getDocumentCatalog().getOCProperties());
+            droppedOutsideCropGlyphs = 0;
+            droppedOptionalContentGlyphs = 0;
+            symbolPrivateUse.clear();
+            otherPrivateUse.clear();
             backwardJumps = 0;
             previousPosition = null;
             glyphBoxes.clear();
@@ -914,8 +1141,25 @@ public class PdfTextExtractor {
             super.startPage(page);
         }
 
+        /** Records which fonts produced Private Use Area code points (icon fonts are decorative and ignored). */
+        private void recordPrivateUse(TextPosition text) {
+            String u = text.getUnicode();
+            if (u == null || u.isEmpty()) {
+                return;
+            }
+            PDFont font = text.getFont();
+            u.codePoints().filter(SymbolFontCharacters::isPrivateUse).forEach(cp -> {
+                if (SymbolFontCharacters.isSymbolFont(font)) {
+                    symbolPrivateUse.add(cp);
+                } else if (font == null || !UnmappedGlyphClassifier.isIconFontName(font.getName())) {
+                    otherPrivateUse.add(cp);
+                }
+            });
+        }
+
         @Override
         protected void processTextPosition(TextPosition text) {
+            recordPrivateUse(text);
             int keptBefore = keptCount();
             super.processTextPosition(text);
             // Called in content-stream order regardless of sortByPosition.
@@ -1047,7 +1291,7 @@ public class PdfTextExtractor {
                 return;
             }
             String outText = result.text();
-            if (outText.startsWith("10^") && isDecimalNumberTailBeforeChunk()) {
+            if (outText.startsWith(TenPowerSuperscriptRewriter.RESTORED_TEN_POWER) && isDecimalNumberTailBeforeChunk()) {
                 // Cross-chunk case: previous chunk ended with "...0," or "...0.".
                 outText = "10 " + outText.substring(3);
             }

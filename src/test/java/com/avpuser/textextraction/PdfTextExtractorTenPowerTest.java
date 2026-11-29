@@ -92,6 +92,8 @@ class PdfTextExtractorTenPowerTest {
                 PageDraw page = new PageDraw(content);
                 drawText(page, 50, 700, BASE_SIZE, "Page1 ");
                 drawTenPower(page, 90, 700, "5");
+                // A bare single-digit 10^N needs power context (count unit), otherwise it is a footnote.
+                drawText(page, 105, 700, BASE_SIZE, " CFU/ml");
             }
             PDPage page2 = new PDPage(PDRectangle.A4);
             document.addPage(page2);
@@ -146,6 +148,39 @@ class PdfTextExtractorTenPowerTest {
         String actual = extractRequired(pdf);
         assertTrue(actual.contains("exactly 10"), actual);
         assertFalse(actual.contains("10^"), actual);
+    }
+
+    @Test
+    void explicitCaretPowersInSource_withoutUnitsOnLine_areKeptVerbatim() throws Exception {
+        // "^" typed in the PDF is the author's notation, not a restored superscript: never demoted.
+        byte[] pdf = createPdf(page -> {
+            drawText(page, 50, 720, BASE_SIZE, "Result 10^5");
+            drawText(page, 50, 700, BASE_SIZE, "Norma 10^3");
+            drawText(page, 50, 680, BASE_SIZE, "10^3");
+        });
+        String text = extractRequired(pdf);
+        assertTrue(text.contains("Result 10^5"), text);
+        assertTrue(text.contains("Norma 10^3"), text);
+        assertFalse(text.contains("10 5") || text.contains("10 3"), text);
+        assertFalse(text.contains("\uFDD0"), text);
+        try (PDDocument document = Loader.loadPDF(pdf)) {
+            assertEquals(normalizeNewlines(new PDFTextStripper().getText(document)).trim(),
+                    normalizeNewlines(text).trim());
+        }
+    }
+
+    @Test
+    void raisedFootnoteAfterIntegerTen_withoutPowerContext_isSeparatedNotPower() throws Exception {
+        // "Гомоцистеин 10²" with footnote 2 — the value is 10, not 100.
+        byte[] pdf = createPdf(page -> {
+            drawText(page, 50, 700, BASE_SIZE, "Homocysteine ");
+            drawTenPower(page, 130, 700, "2");
+            drawText(page, 160, 700, BASE_SIZE, " umol/L 5 - 15");
+        });
+        String text = extractRequired(pdf);
+        assertFalse(text.contains("10^2"), text);
+        assertFalse(text.contains("102"), text);
+        assertTrue(text.contains("10 2"), text);
     }
 
     @Test

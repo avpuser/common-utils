@@ -1,6 +1,10 @@
 package com.avpuser.textextraction;
 
+import org.apache.pdfbox.contentstream.operator.Operator;
+import org.apache.pdfbox.pdfparser.PDFStreamParser;
 import org.apache.pdfbox.pdmodel.font.PDFont;
+import org.apache.pdfbox.pdmodel.font.PDType3CharProc;
+import org.apache.pdfbox.pdmodel.font.PDType3Font;
 import org.apache.pdfbox.pdmodel.font.PDVectorFont;
 
 import java.awt.geom.GeneralPath;
@@ -48,6 +52,44 @@ final class UnmappedGlyphClassifier {
         String base = name.replaceFirst("^[A-Z]{6}\\+", "").toLowerCase(Locale.ROOT);
         return ICON_FONT.matcher(base).find();
     }
+
+    /**
+     * True only when the glyph provably paints something: a non-empty outline (vector fonts) or a Type 3
+     * glyph procedure with painting operators. Unknown ⇒ false.
+     */
+    static boolean hasInk(PDFont font, int code) {
+        if (font instanceof PDVectorFont vector) {
+            try {
+                GeneralPath path = vector.getPath(code);
+                if (path == null) {
+                    return false;
+                }
+                Rectangle2D b = path.getBounds2D();
+                return !b.isEmpty() && b.getWidth() > 0 && b.getHeight() > 0;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        if (font instanceof PDType3Font type3) {
+            try {
+                PDType3CharProc proc = type3.getCharProc(code);
+                if (proc == null) {
+                    return false;
+                }
+                for (Object token : new PDFStreamParser(proc).parse()) {
+                    if (token instanceof Operator op && PAINTING_OPERATORS.contains(op.getName())) {
+                        return true;
+                    }
+                }
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static final java.util.Set<String> PAINTING_OPERATORS =
+            java.util.Set.of("f", "F", "f*", "S", "s", "B", "B*", "b", "b*", "Do", "BI", "sh");
 
     private static boolean isInvisible(PDFont font, int code) {
         if (!(font instanceof PDVectorFont vector)) {
