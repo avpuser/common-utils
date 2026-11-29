@@ -148,6 +148,36 @@ class PdfTextExtractorTenPowerTest {
         assertFalse(actual.contains("10^"), actual);
     }
 
+    @Test
+    void raisedFootnoteAfterDecimalComma_isNotInterpretedAsTenPower_andNotGlued() throws Exception {
+        byte[] pdf = createPdf(page -> {
+            drawText(page, 50, 700, BASE_SIZE, "Lipoprotein(a) 0,");
+            float prefix = page.font.getStringWidth("Lipoprotein(a) 0,") / 1000f * BASE_SIZE;
+            drawTenPower(page, 50 + prefix, 700, "1");
+            drawText(page, 50 + prefix + 24, 700, BASE_SIZE, " g/L");
+        });
+
+        String text = extractRequired(pdf);
+        assertFalse(text.contains("0,10^1"), text);
+        assertFalse(text.contains("0,101"), text);
+        assertTrue(text.contains("0,10 1") || text.contains("0,10\n1"), text);
+    }
+
+    @Test
+    void raisedFootnoteAfterDecimalDot_isNotInterpretedAsTenPower_andNotGlued() throws Exception {
+        byte[] pdf = createPdf(page -> {
+            drawText(page, 50, 700, BASE_SIZE, "Lipoprotein(a) 0.");
+            float prefix = page.font.getStringWidth("Lipoprotein(a) 0.") / 1000f * BASE_SIZE;
+            drawTenPower(page, 50 + prefix, 700, "3");
+            drawText(page, 50 + prefix + 24, 700, BASE_SIZE, " g/L");
+        });
+
+        String text = extractRequired(pdf);
+        assertFalse(text.contains("0.10^3"), text);
+        assertFalse(text.contains("0.103"), text);
+        assertTrue(text.contains("0.10 3") || text.contains("0.10\n3"), text);
+    }
+
     private static String extractRequired(byte[] pdf) {
         Optional<String> text = PdfTextExtractor.extractTextFromPdfBytes(pdf);
         assertTrue(text.isPresent(), "expected native text extraction to succeed");
@@ -221,4 +251,5 @@ class PdfTextExtractorTenPowerTest {
         // Content-stream Y grows upward: raise by increasing Y.
         drawText(page, x, y + RAISE, EXP_SIZE, text);
     }
+
 }

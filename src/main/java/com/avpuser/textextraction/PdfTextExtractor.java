@@ -887,6 +887,11 @@ public class PdfTextExtractor {
         private final List<float[]> glyphBoxes = new ArrayList<>();
         private TextPosition previousKept;
         private int runId;
+        /** Last emitted text position to avoid gluing raised footnotes across writeString chunks. */
+        private TextPosition lastWrittenPosition;
+        /** Last two emitted non-whitespace characters (for cross-chunk decimal-footnote context). */
+        private char previousWrittenChar;
+        private char lastWrittenChar;
 
         TenPowerAwareTextStripper() throws IOException {
             super();
@@ -903,6 +908,9 @@ public class PdfTextExtractor {
             glyphBoxes.clear();
             previousKept = null;
             runId = 0;
+            lastWrittenPosition = null;
+            previousWrittenChar = '\0';
+            lastWrittenChar = '\0';
             super.startPage(page);
         }
 
@@ -1013,7 +1021,10 @@ public class PdfTextExtractor {
         private void writeChunk(String text, List<TextPosition> textPositions) throws IOException {
             if (pending.isEmpty() && !TenPowerSuperscriptRewriter.mayNeedRewrite(textPositions)) {
                 // Keep PDFBox's own string (spacing/normalization) when no 10^N fix applies.
+                prependSeparatorForRaisedFootnote(textPositions);
                 super.writeString(text, textPositions);
+                updateWrittenCharHistory(text);
+                updateLastWrittenPosition(textPositions);
                 return;
             }
             List<TextPosition> combined = new ArrayList<>(pending.size() + textPositions.size());
@@ -1035,31 +1046,96 @@ public class PdfTextExtractor {
             if (result.text().isEmpty()) {
                 return;
             }
-            // Caret inserted → rewritten; otherwise keep PDFBox normalization (e.g. plain trailing 10).
-            super.writeString(result.text().indexOf('^') >= 0 ? result.text() : originalCombined, textPositions);
+            String outText = result.text();
+            if (outText.startsWith("10^") && isDecimalNumberTailBeforeChunk()) {
+                // Cross-chunk case: previous chunk ended with "...0," or "...0.".
+                outText = "10 " + outText.substring(3);
+            }
+            // Keep PDFBox normalization only when rewriter produced the same designation.
+            // If rewriter changed notation (e.g. footnote/power disambiguation), preserve that change.
+            prependSeparatorForRaisedFootnote(textPositions);
+            String emitted = outText.equals(originalCombined) ? originalCombined : outText;
+            super.writeString(emitted, textPositions);
+            updateWrittenCharHistory(emitted);
+            updateLastWrittenPosition(textPositions);
+        }
+
+        private void prependSeparatorForRaisedFootnote(List<TextPosition> textPositions) throws IOException {
+            if (textPositions == null || textPositions.isEmpty() || lastWrittenPosition == null) {
+                return;
+            }
+            TextPosition first = textPositions.get(0);
+            if (TenPowerSuperscriptRewriter.needsFootnoteSeparation(lastWrittenPosition, first)) {
+                super.writeString(" ", List.of());
+            }
+        }
+
+        private void updateLastWrittenPosition(List<TextPosition> textPositions) {
+            if (textPositions == null || textPositions.isEmpty()) {
+                return;
+            }
+            for (int i = textPositions.size() - 1; i >= 0; i--) {
+                TextPosition tp = textPositions.get(i);
+                String u = tp.getUnicode();
+                if (u != null && !u.isBlank()) {
+                    lastWrittenPosition = tp;
+                    return;
+                }
+            }
+        }
+
+        private boolean isDecimalNumberTailBeforeChunk() {
+            return (lastWrittenChar == '.' || lastWrittenChar == ',')
+                    && previousWrittenChar >= '0' && previousWrittenChar <= '9';
+        }
+
+        private void updateWrittenCharHistory(String emitted) {
+            if (emitted == null || emitted.isEmpty()) {
+                return;
+            }
+            for (int i = 0; i < emitted.length(); i++) {
+                char ch = emitted.charAt(i);
+                if (Character.isWhitespace(ch)) {
+                    continue;
+                }
+                previousWrittenChar = lastWrittenChar;
+                lastWrittenChar = ch;
+            }
         }
 
         @Override
         protected void writeWordSeparator() throws IOException {
             flushPending();
+            lastWrittenPosition = null;
+            previousWrittenChar = '\0';
+            lastWrittenChar = '\0';
             super.writeWordSeparator();
         }
 
         @Override
         protected void writeLineSeparator() throws IOException {
             flushPending();
+            lastWrittenPosition = null;
+            previousWrittenChar = '\0';
+            lastWrittenChar = '\0';
             super.writeLineSeparator();
         }
 
         @Override
         protected void writeParagraphEnd() throws IOException {
             flushPending();
+            lastWrittenPosition = null;
+            previousWrittenChar = '\0';
+            lastWrittenChar = '\0';
             super.writeParagraphEnd();
         }
 
         @Override
         protected void writePageEnd() throws IOException {
             flushPending();
+            lastWrittenPosition = null;
+            previousWrittenChar = '\0';
+            lastWrittenChar = '\0';
             super.writePageEnd();
         }
 
@@ -1074,6 +1150,7 @@ public class PdfTextExtractor {
             pendingOriginalText = "";
             if (!flushed.isEmpty()) {
                 super.writeString(flushed, List.of());
+                updateWrittenCharHistory(flushed);
             }
         }
     }

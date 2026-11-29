@@ -36,6 +36,11 @@ final class TenPowerSuperscriptRewriter {
                 return true;
             }
         }
+        for (int i = 1; i < positions.size(); i++) {
+            if (needsFootnoteSeparation(positions.get(i - 1), positions.get(i))) {
+                return true;
+            }
+        }
         // Trailing bare "10" may join a raised exponent in the next writeString (font-size split).
         int n = positions.size();
         return n >= 2 && isIncompleteTenBasePrefix(positions, n - 2);
@@ -62,7 +67,7 @@ final class TenPowerSuperscriptRewriter {
             if (remaining == 2 && isIncompleteTenBasePrefix(positions, i)) {
                 return new Result(out.toString(), new ArrayList<>(positions.subList(i, positions.size())));
             }
-            appendUnicode(out, positions.get(i));
+            appendWithFootnoteSeparation(out, positions, i);
             i++;
         }
         return new Result(out.toString(), List.of());
@@ -103,6 +108,7 @@ final class TenPowerSuperscriptRewriter {
             // Part of a longer flat number (e.g. 110…); not a bare base-10 power.
             return 0;
         }
+        boolean decimalValuePrefix = isDecimalValuePrefix(positions, start);
         float baseFs = averageFontSize(one, zero);
         float baseY = averageY(one, zero);
         int expStart = start + 2;
@@ -127,6 +133,14 @@ final class TenPowerSuperscriptRewriter {
         }
         if (!seenDigit || expEnd == expStart) {
             return 0;
+        }
+        if (decimalValuePrefix) {
+            // "0,10¹" / "0.10¹" — keep source notation as a footnote marker, avoid automatic power conversion.
+            out.append("10 ");
+            for (int j = expStart; j < expEnd; j++) {
+                out.append(primaryChar(positions.get(j)));
+            }
+            return expEnd - start;
         }
         out.append("10^");
         for (int j = expStart; j < expEnd; j++) {
@@ -170,6 +184,21 @@ final class TenPowerSuperscriptRewriter {
         return raise >= MIN_RAISE_RATIO * baseFs;
     }
 
+    /**
+     * True when the candidate base "10" is part of a decimal value (e.g. "0,10" / "0.10").
+     * Raised trailing digits there are usually footnotes and must not be treated as powers of ten.
+     */
+    private static boolean isDecimalValuePrefix(List<TextPosition> positions, int start) {
+        if (start < 2) {
+            return false;
+        }
+        char sep = primaryChar(positions.get(start - 1));
+        if (sep != '.' && sep != ',') {
+            return false;
+        }
+        return isAsciiDigit(primaryChar(positions.get(start - 2)));
+    }
+
     private static boolean sameBaselineBand(TextPosition a, TextPosition b) {
         float fs = Math.max(a.getFontSizeInPt(), b.getFontSizeInPt());
         if (fs <= 0f) {
@@ -196,6 +225,10 @@ final class TenPowerSuperscriptRewriter {
         return primaryChar(tp) == expected;
     }
 
+    private static boolean isAsciiDigit(char ch) {
+        return ch >= '0' && ch <= '9';
+    }
+
     private static boolean isExponentSign(char ch) {
         return ch == '-' || ch == '+' || ch == '\u2212';
     }
@@ -213,6 +246,30 @@ final class TenPowerSuperscriptRewriter {
         if (u != null && !u.isEmpty()) {
             out.append(u);
         }
+    }
+
+    private static void appendWithFootnoteSeparation(StringBuilder out, List<TextPosition> positions, int i) {
+        if (i > 0) {
+            if (needsFootnoteSeparation(positions.get(i - 1), positions.get(i))) {
+                out.append(' ');
+            }
+        }
+        appendUnicode(out, positions.get(i));
+    }
+
+    static boolean needsFootnoteSeparation(TextPosition prev, TextPosition cur) {
+        char prevCh = primaryChar(prev);
+        char curCh = primaryChar(cur);
+        if (!isAsciiDigit(prevCh) || !isAsciiDigit(curCh)) {
+            return false;
+        }
+        // Conservative "raised marker" test independent of font-size reporting quirks.
+        float h = Math.max(1f, Math.max(prev.getHeightDir(), cur.getHeightDir()));
+        float prevFs = Math.max(1f, prev.getFontSizeInPt());
+        float curFs = cur.getFontSizeInPt();
+        boolean raisedByY = (prev.getYDirAdj() - cur.getYDirAdj()) >= 0.2f * h;
+        boolean smallerByFont = curFs > 0f && curFs <= 0.8f * prevFs;
+        return raisedByY || smallerByFont;
     }
 
     private static float averageFontSize(TextPosition a, TextPosition b) {
