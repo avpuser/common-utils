@@ -107,6 +107,14 @@ public class PdfTextExtractor {
      */
     static final int MIN_CONTENT_BYTES_VECTOR_PAGE_WITH_IMAGES = 4096;
 
+    /**
+     * A page whose glyphs jump back to the left on the same baseline at least this many times was drawn
+     * out of reading order (e.g. DevExpress XtraReports draws table cells right-to-left). Such a page
+     * is re-extracted with {@code sortByPosition=true}; all other pages keep content-stream order.
+     * One isolated jump (a header label drawn after its neighbour) occurs in normal documents.
+     */
+    static final int MIN_BACKWARD_JUMPS_FOR_POSITION_SORT = 2;
+
     /** Per-page decision of the native text-layer quality gate. */
     public enum PageVerdict {
         READABLE,
@@ -119,7 +127,8 @@ public class PdfTextExtractor {
      * Diagnostic result of one page: verdict and, for {@link PageVerdict#UNREADABLE}, a stable
      * reason code with details (also written to logs).
      */
-    public record PageReport(int pageNumber, PageVerdict verdict, String reason, int textLength) {
+    public record PageReport(int pageNumber, PageVerdict verdict, String reason, int textLength,
+                             int backwardJumps, boolean overlappingTextRuns, boolean sortedByPosition, String text) {
     }
 
     /**
@@ -157,7 +166,9 @@ public class PdfTextExtractor {
                 return new ExtractionReport(Optional.empty(), pageReports);
             }
 
-            PDFTextStripper stripper = new TenPowerAwareTextStripper();
+            TenPowerAwareTextStripper stripper = new TenPowerAwareTextStripper();
+            TenPowerAwareTextStripper positionSortedStripper = null;
+            List<Integer> sortedPageNumbers = new ArrayList<>();
 
             List<String> acceptedPageTexts = new ArrayList<>();
             List<Integer> badPageNumbers = new ArrayList<>();
@@ -173,10 +184,43 @@ public class PdfTextExtractor {
                 PageContentStats stats = PageContentStats.analyze(page);
 
                 PageVerdict verdict = evaluatePage(pageText, page, stats);
+                int backwardJumps = stripper.backwardJumps();
+                boolean overlappingTextRuns = backwardJumps >= MIN_BACKWARD_JUMPS_FOR_POSITION_SORT
+                        && stripper.hasOverlappingTextRuns();
+                boolean sortedByPosition = false;
                 String reason = null;
                 switch (verdict) {
                     case READABLE:
                     case SPARSE_OK:
+                        // Gate decided on stream-order text (same glyphs); only the order is repaired here.
+                        if (backwardJumps >= MIN_BACKWARD_JUMPS_FOR_POSITION_SORT && overlappingTextRuns) {
+                            // Sorting by x would interleave the characters of overlapping strings
+                            // (overflowing cell text, text under a cover box) — keep stream order (+ separators).
+                            logger.info("PDF page {} is drawn out of reading order (backwardJumps={}) but has "
+                                    + "overlapping text runs — position sort skipped", pageIndex, backwardJumps);
+                        } else if (backwardJumps >= MIN_BACKWARD_JUMPS_FOR_POSITION_SORT) {
+                            if (positionSortedStripper == null) {
+                                positionSortedStripper = new TenPowerAwareTextStripper();
+                                positionSortedStripper.setSortByPosition(true);
+                            }
+                            positionSortedStripper.setStartPage(pageIndex);
+                            positionSortedStripper.setEndPage(pageIndex);
+                            String sortedText = positionSortedStripper.getText(document);
+                            PageVerdict sortedVerdict = evaluatePage(sortedText, page, stats);
+                            if (sortedVerdict == PageVerdict.READABLE || sortedVerdict == PageVerdict.SPARSE_OK) {
+                                pageText = sortedText;
+                                sortedByPosition = true;
+                                sortedPageNumbers.add(pageIndex);
+                                logger.info("PDF page {} is drawn out of reading order (backwardJumps={}) — "
+                                        + "re-extracted with position sort", pageIndex, backwardJumps);
+                            } else {
+                                // Never pay for OCR because of a failed repair: keep the stream-order text
+                                // (already accepted by the gate, cells separated by A).
+                                logger.warn("PDF page {} position-sorted text failed the quality gate ({}) — "
+                                                + "keeping stream-order text (backwardJumps={})",
+                                        pageIndex, describeUnreadableReason(sortedText, page, stats), backwardJumps);
+                            }
+                        }
                         acceptedPageTexts.add(pageText);
                         okPages++;
                         break;
@@ -191,12 +235,14 @@ public class PdfTextExtractor {
                     default:
                         throw new IllegalStateException("Unexpected verdict: " + verdict);
                 }
-                pageReports.add(new PageReport(pageIndex, verdict, reason, nativeTextLength(pageText)));
+                pageReports.add(new PageReport(pageIndex, verdict, reason, nativeTextLength(pageText),
+                        backwardJumps, overlappingTextRuns, sortedByPosition, pageText));
             }
 
             logger.info(
-                    "PDF text extraction summary: pages={}, okPages={}, emptyPages={}, badPages={}, badReasons={}",
-                    pageCount, okPages, emptyPages, badPageNumbers, badReasons);
+                    "PDF text extraction summary: pages={}, okPages={}, emptyPages={}, badPages={}, badReasons={}, "
+                            + "positionSortedPages={}",
+                    pageCount, okPages, emptyPages, badPageNumbers, badReasons, sortedPageNumbers);
 
             if (!badPageNumbers.isEmpty()) {
                 logger.warn(
@@ -807,6 +853,24 @@ public class PdfTextExtractor {
     }
 
     /**
+     * True when {@code next} (in content-stream order) starts on the same baseline as {@code previous}
+     * but to the left of its start by more than a glyph width — not kerning, overprint or a superscript.
+     * Whitespace glyphs are ignored.
+     */
+    static boolean isBackwardJump(TextPosition previous, TextPosition next) {
+        String pu = previous.getUnicode();
+        String nu = next.getUnicode();
+        if (pu == null || nu == null || pu.isBlank() || nu.isBlank()) {
+            return false;
+        }
+        float height = Math.max(1f, Math.max(previous.getHeightDir(), next.getHeightDir()));
+        if (Math.abs(next.getYDirAdj() - previous.getYDirAdj()) > 0.5f * height) {
+            return false;
+        }
+        return next.getXDirAdj() < previous.getXDirAdj() - Math.max(2f, previous.getWidthDirAdj());
+    }
+
+    /**
      * PDFTextStripper that rewrites geometrically raised digits after a literal base {@code 10}
      * into {@code 10^…} (multi-digit and signed exponents). Flat numbers and non-base-10
      * raised markers are left unchanged.
@@ -816,12 +880,137 @@ public class PdfTextExtractor {
         /** PDFBox-normalized text for {@link #pending} when a trailing {@code 10} is held. */
         private String pendingOriginalText = "";
 
+        /** Same-baseline jumps to the left in content-stream order on the current page (see {@link #isBackwardJump}). */
+        private int backwardJumps;
+        private TextPosition previousPosition;
+        /** Kept (non-suppressed, non-blank) glyph boxes of the page: {x0, x1, y, height, runId}. */
+        private final List<float[]> glyphBoxes = new ArrayList<>();
+        private TextPosition previousKept;
+        private int runId;
+
         TenPowerAwareTextStripper() throws IOException {
             super();
         }
 
+        int backwardJumps() {
+            return backwardJumps;
+        }
+
+        @Override
+        protected void startPage(PDPage page) throws IOException {
+            backwardJumps = 0;
+            previousPosition = null;
+            glyphBoxes.clear();
+            previousKept = null;
+            runId = 0;
+            super.startPage(page);
+        }
+
+        @Override
+        protected void processTextPosition(TextPosition text) {
+            int keptBefore = keptCount();
+            super.processTextPosition(text);
+            // Called in content-stream order regardless of sortByPosition.
+            if (previousPosition != null && isBackwardJump(previousPosition, text)) {
+                backwardJumps++;
+            }
+            previousPosition = text;
+            if (keptCount() > keptBefore) {
+                recordGlyphBox(text);
+            }
+        }
+
+        private int keptCount() {
+            int n = 0;
+            for (List<TextPosition> article : charactersByArticle) {
+                n += article.size();
+            }
+            return n;
+        }
+
+        /** A run is a left-to-right sequence on one baseline in stream order; any other move starts a new run. */
+        private void recordGlyphBox(TextPosition t) {
+            String u = t.getUnicode();
+            if (u == null || u.isBlank()) {
+                return;
+            }
+            if (previousKept != null) {
+                float h = Math.max(1f, Math.max(previousKept.getHeightDir(), t.getHeightDir()));
+                boolean sameLine = Math.abs(t.getYDirAdj() - previousKept.getYDirAdj()) <= 0.5f * h;
+                if (!sameLine || t.getXDirAdj() < previousKept.getXDirAdj() + 0.5f * previousKept.getWidthDirAdj()) {
+                    runId++;
+                }
+            }
+            glyphBoxes.add(new float[]{t.getXDirAdj(), t.getXDirAdj() + t.getWidthDirAdj(), t.getYDirAdj(),
+                    Math.max(1f, t.getHeightDir()), runId});
+            previousKept = t;
+        }
+
+        /**
+         * True when glyphs of two different runs share a baseline and overlap horizontally (more than 30%
+         * of the narrower glyph): sorting such a page by position would interleave their characters.
+         */
+        boolean hasOverlappingTextRuns() {
+            List<float[]> boxes = new ArrayList<>(glyphBoxes);
+            boxes.sort((a, b) -> a[2] != b[2] ? Float.compare(a[2], b[2]) : Float.compare(a[0], b[0]));
+            for (int i = 0; i < boxes.size(); i++) {
+                float[] a = boxes.get(i);
+                for (int j = i + 1; j < boxes.size(); j++) {
+                    float[] b = boxes.get(j);
+                    if (b[2] - a[2] > 0.5f * Math.max(a[3], b[3])) {
+                        break;
+                    }
+                    if (a[4] == b[4]) {
+                        continue;
+                    }
+                    float overlap = Math.min(a[1], b[1]) - Math.max(a[0], b[0]);
+                    if (overlap > 0.3f * Math.min(a[1] - a[0], b[1] - b[0])) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /**
+         * PDFBox (unsorted) never separates glyphs when the next one starts to the LEFT on the same line,
+         * so cells drawn out of order glue ("124" + "06.24" → "12406.24"). Split such a chunk and emit a
+         * word separator between the parts; the order of the parts is left unchanged.
+         */
         @Override
         protected void writeString(String text, List<TextPosition> textPositions) throws IOException {
+            int start = 0;
+            for (int i = 1; i < textPositions.size(); i++) {
+                if (isBackwardJump(textPositions.get(i - 1), textPositions.get(i))) {
+                    writeChunk(chunkText(text, textPositions, start, i), textPositions.subList(start, i));
+                    writeWordSeparator();
+                    start = i;
+                }
+            }
+            if (start == 0) {
+                writeChunk(text, textPositions);
+            } else {
+                writeChunk(chunkText(text, textPositions, start, textPositions.size()),
+                        textPositions.subList(start, textPositions.size()));
+            }
+        }
+
+        /** Text of positions [from, to): PDFBox's own string when it maps 1:1 to positions, else the glyphs' Unicode. */
+        private static String chunkText(String text, List<TextPosition> positions, int from, int to) {
+            if (text.length() == positions.size()) {
+                return text.substring(from, to);
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int k = from; k < to; k++) {
+                String u = positions.get(k).getUnicode();
+                if (u != null) {
+                    sb.append(u);
+                }
+            }
+            return sb.toString();
+        }
+
+        private void writeChunk(String text, List<TextPosition> textPositions) throws IOException {
             if (pending.isEmpty() && !TenPowerSuperscriptRewriter.mayNeedRewrite(textPositions)) {
                 // Keep PDFBox's own string (spacing/normalization) when no 10^N fix applies.
                 super.writeString(text, textPositions);
