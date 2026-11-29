@@ -86,18 +86,13 @@ public class PdfTextExtractor {
      */
     private static final int MIN_NATIVE_TEXT_WITH_FULL_PAGE_RASTER = 400;
 
-    /**
-     * A single font must draw at least this many glyphs before its own unmapped ratio is trusted
-     * (a couple of icon/bullet glyphs without ToUnicode must not force OCR).
+    /*
+     * Glyphs without usable Unicode are dropped from the extracted text by PDFBox (composite fonts),
+     * e.g. a whole "result" column or a single value, while the page-level ratio stays low because
+     * names/units/references use a healthy font. There is no count threshold: every such glyph is
+     * potential content unless UnmappedGlyphClassifier proves it decorative (invisible outline,
+     * icon font). Glyph-count thresholds and outline shapes are deliberately not used.
      */
-    static final int MIN_GLYPHS_PER_FONT_FOR_UNMAPPED_CHECK = 8;
-
-    /**
-     * If one font draws mostly glyphs without usable Unicode, PDFBox silently drops them from the
-     * extracted text (composite fonts) — e.g. a whole "result" column — while the page-level ratio
-     * stays low because names/units/references use a healthy font.
-     */
-    static final double MIN_FONT_UNMAPPED_RATIO = 0.90;
 
     /**
      * Blank-text page: any raster (or union of significant rasters) at/above this share of the page
@@ -305,6 +300,12 @@ public class PdfTextExtractor {
             return PageVerdict.UNREADABLE;
         }
 
+        // Smaller rasters: decide by content, not by size — a one-row screenshot of a result is
+        // tiny, a seal is not. Seals/logos (colored ink) and signatures (few wide strokes) stay EMPTY.
+        if (stats.textLikeImage() != null) {
+            return PageVerdict.UNREADABLE;
+        }
+
         // Heavy vector content next to a small logo (e.g. text exported as outlines) — the image
         // exemption above is meant for light stamp pages only.
         if (stats.effectiveContentBytes() >= MIN_CONTENT_BYTES_VECTOR_PAGE_WITH_IMAGES) {
@@ -331,6 +332,11 @@ public class PdfTextExtractor {
                 return String.format(Locale.ROOT, "blank_text_with_partial_page_image(cover=%.2f)",
                         stats.blankPageImageCoverRatio());
             }
+            DrawnImage textLike = stats.textLikeImage();
+            if (textLike != null) {
+                return String.format(Locale.ROOT, "blank_text_with_text_like_image(cover=%.3f, lines=%d, why=%s)",
+                        textLike.clippedArea / stats.pageArea, textLike.detection.textLines(), textLike.detection.why());
+            }
             if (stats.effectiveContentBytes() >= MIN_CONTENT_BYTES_VECTOR_PAGE_WITH_IMAGES) {
                 return "blank_text_with_heavy_vector_content(bytes=" + stats.effectiveContentBytes() + ")";
             }
@@ -343,7 +349,8 @@ public class PdfTextExtractor {
         if (stats.hasFontWithoutUnicodeMapping()) {
             FontGlyphStats f = stats.worstUnmappedFont;
             return "font_without_unicode_mapping(font=" + f.fontName
-                    + ", unmapped=" + f.unmapped + "/" + f.glyphs + ")";
+                    + ", unmapped=" + f.unmapped + "/" + f.glyphs
+                    + ", potentialContent=" + f.unmappedContent + ")";
         }
         if (ReadableTextChecker.looksLikeLatin1Mojibake(pageText)) {
             return String.format(Locale.ROOT, "latin1_mojibake_text(latin1LetterRatio=%.2f)",
@@ -427,11 +434,16 @@ public class PdfTextExtractor {
          * enough glyphs to be trusted; null when every font has usable Unicode.
          */
         final FontGlyphStats worstUnmappedFont;
+        /** Images actually painted on the page (classified lazily, only for blank-text pages). */
+        final List<DrawnImage> drawnImages;
+        private boolean textLikeImageResolved;
+        private DrawnImage textLikeImage;
 
         private PageContentStats(int glyphCount, int unmappedGlyphCount,
                                  float maxImageDisplayArea, float unionSignificantImageArea,
                                  float pageArea, int contentStreamBytes, long drawnFormContentBytes,
-                                 float maxClippedImageArea, FontGlyphStats worstUnmappedFont) {
+                                 float maxClippedImageArea, FontGlyphStats worstUnmappedFont,
+                                 List<DrawnImage> drawnImages) {
             this.glyphCount = glyphCount;
             this.unmappedGlyphCount = unmappedGlyphCount;
             this.maxImageDisplayArea = maxImageDisplayArea;
@@ -441,6 +453,7 @@ public class PdfTextExtractor {
             this.drawnFormContentBytes = drawnFormContentBytes;
             this.maxClippedImageArea = maxClippedImageArea;
             this.worstUnmappedFont = worstUnmappedFont;
+            this.drawnImages = drawnImages;
         }
 
         static PageContentStats analyze(PDPage page) throws IOException {
@@ -458,21 +471,45 @@ public class PdfTextExtractor {
                     contentStreamBytes,
                     probe.drawnFormContentBytes,
                     probe.maxClippedImageArea,
-                    worstUnmappedFont(probe.fontStats.values()));
+                    worstUnmappedFont(probe.fontStats.values()),
+                    probe.drawnImages);
         }
 
         private static FontGlyphStats worstUnmappedFont(Iterable<FontGlyphStats> fonts) {
             FontGlyphStats worst = null;
             for (FontGlyphStats f : fonts) {
-                if (f.glyphs < MIN_GLYPHS_PER_FONT_FOR_UNMAPPED_CHECK
-                        || (double) f.unmapped / f.glyphs < MIN_FONT_UNMAPPED_RATIO) {
+                if (f.unmappedContent == 0) {
                     continue;
                 }
-                if (worst == null || f.unmapped > worst.unmapped) {
+                if (worst == null || f.unmappedContent > worst.unmappedContent) {
                     worst = f;
                 }
             }
             return worst;
+        }
+
+        /**
+         * First painted image that looks like printed text (largest first), or null. Decodes images
+         * only when called — i.e. only for pages without native text.
+         */
+        DrawnImage textLikeImage() {
+            if (!textLikeImageResolved) {
+                textLikeImageResolved = true;
+                List<DrawnImage> bySize = new ArrayList<>(drawnImages);
+                bySize.sort((a, b) -> Float.compare(b.clippedArea, a.clippedArea));
+                java.util.Set<Object> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+                for (DrawnImage d : bySize) {
+                    if (d.clippedArea < MIN_TEXT_LIKE_IMAGE_AREA_PT2 || !seen.add(d.identity)) {
+                        continue;
+                    }
+                    d.detection = RasterTextDetector.analyze(d.image);
+                    if (d.detection.textLike()) {
+                        textLikeImage = d;
+                        break;
+                    }
+                }
+            }
+            return textLikeImage;
         }
 
         boolean hasFontWithoutUnicodeMapping() {
@@ -506,11 +543,33 @@ public class PdfTextExtractor {
         }
     }
 
+    /**
+     * Below this painted area (pt², ≈ 2.5 × 0.7 cm) an image cannot hold a legible result row
+     * (icons, QR finder marks, separators) and is not decoded.
+     */
+    static final float MIN_TEXT_LIKE_IMAGE_AREA_PT2 = 400f;
+
+    /** One image paint on a page. */
+    static final class DrawnImage {
+        final PDImage image;
+        final Object identity;
+        final float clippedArea;
+        RasterTextDetector.Result detection;
+
+        DrawnImage(PDImage image, float clippedArea) {
+            this.image = image;
+            this.identity = image instanceof PDImageXObject x ? x.getCOSObject() : image;
+            this.clippedArea = clippedArea;
+        }
+    }
+
     /** Glyph counters of one font on one page. */
     static final class FontGlyphStats {
         final String fontName;
         int glyphs;
         int unmapped;
+        /** Unmapped glyphs not proven decorative (potential digits/letters/symbols of results). */
+        int unmappedContent;
 
         FontGlyphStats(String fontName) {
             this.fontName = fontName;
@@ -595,6 +654,9 @@ public class PdfTextExtractor {
         private final List<float[]> significantImageRects = new ArrayList<>();
         /** Keyed by font dictionary identity (same font object ⇒ same stats). */
         private final Map<Object, FontGlyphStats> fontStats = new IdentityHashMap<>();
+        /** Cached "provably decorative" decision for unmapped glyph codes, per font. */
+        private final Map<Object, Map<Integer, Boolean>> decorativeGlyphs = new IdentityHashMap<>();
+        private final List<DrawnImage> drawnImages = new ArrayList<>();
 
         private ContentProbe(PDPage page, PDRectangle pageBox, float pageArea) {
             super(page);
@@ -616,6 +678,12 @@ public class PdfTextExtractor {
             f.glyphs++;
             if (!mapped) {
                 f.unmapped++;
+                boolean decorative = decorativeGlyphs
+                        .computeIfAbsent(key, k -> new java.util.HashMap<>())
+                        .computeIfAbsent(code, c -> UnmappedGlyphClassifier.isProvablyDecorative(font, c));
+                if (!decorative) {
+                    f.unmappedContent++;
+                }
             }
         }
 
@@ -655,6 +723,7 @@ public class PdfTextExtractor {
             }
             float clippedArea = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1]);
             maxClippedImageArea = Math.max(maxClippedImageArea, clippedArea);
+            drawnImages.add(new DrawnImage(image, clippedArea));
             if (clippedArea / pageArea >= MIN_SIGNIFICANT_IMAGE_RATIO) {
                 significantImageRects.add(clipped);
             }
