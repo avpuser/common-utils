@@ -27,6 +27,54 @@ public class ReadableTextChecker {
     /** Minimum letters for a short page fragment that is not digit-/symbol-only noise. */
     private static final int    MIN_LETTERS_FOR_SPARSE  = 3;
 
+    /**
+     * Share of letters in U+00C0–U+00FF (À…ÿ) at/above which text is treated as single-byte Cyrillic
+     * decoded through a Latin code page ("Ãåìîãëîáèí"). Real RU/EN lab reports have ~0; German/French
+     * text stays well below (umlauts/accents are a few percent of letters).
+     */
+    static final double MIN_LATIN1_LETTER_RATIO_FOR_MOJIBAKE = 0.30;
+    private static final int MIN_LATIN1_LETTERS_FOR_MOJIBAKE = 5;
+
+    /**
+     * Form-filler characters (signature lines "_____", dotted leaders "......", rules "-----", "=====")
+     * are layout, not content: they must not count as noise runs or dominate character frequency.
+     */
+    private static boolean isFillerChar(int cp) {
+        return cp == '_' || cp == '.' || cp == '-' || cp == '=' || cp == '*' || cp == '~'
+                || cp == 0x00B7 /* · */ || cp == 0x2026 /* … */ || cp == 0x2013 /* – */ || cp == 0x2014 /* — */
+                || cp == 0x2012 || cp == 0x2015 || cp == 0x2500 /* ─ */;
+    }
+
+    /**
+     * True when the text looks like Cyrillic bytes decoded as Latin-1/CP1252 (broken ToUnicode or a
+     * simple font with a Latin encoding over Cyrillic glyphs).
+     */
+    public static boolean looksLikeLatin1Mojibake(String text) {
+        if (StringUtils.isBlank(text)) return false;
+        int[] counts = latin1LetterCounts(text);
+        return counts[1] >= MIN_LATIN1_LETTERS_FOR_MOJIBAKE
+                && (double) counts[1] / counts[0] >= MIN_LATIN1_LETTER_RATIO_FOR_MOJIBAKE;
+    }
+
+    /** Share of letters in U+00C0–U+00FF among all letters (0 when there are no letters). */
+    public static double latin1LetterRatio(String text) {
+        if (StringUtils.isBlank(text)) return 0.0;
+        int[] counts = latin1LetterCounts(text);
+        return counts[0] == 0 ? 0.0 : (double) counts[1] / counts[0];
+    }
+
+    /** @return {letters, lettersInU+00C0..U+00FF} */
+    private static int[] latin1LetterCounts(String text) {
+        int letters = 0;
+        int latin1 = 0;
+        for (int cp : text.codePoints().toArray()) {
+            if (!Character.isLetter(cp)) continue;
+            letters++;
+            if (cp >= 0x00C0 && cp <= 0x00FF) latin1++;
+        }
+        return new int[]{letters, latin1};
+    }
+
     public static boolean looksLikeReadableText(String text) {
         if (StringUtils.isBlank(text)) return false;
 
@@ -98,7 +146,19 @@ public class ReadableTextChecker {
 
         int[] cps = s.codePoints().toArray();
         for (int cp : cps) {
-            if (Character.isWhitespace(cp)) continue;
+            if (Character.isWhitespace(cp)) {
+                // A run is broken by whitespace: a column of identical icons/marks (one per line,
+                // e.g. "✔" checkmarks) is layout, not a noise run like "ÿÿÿÿÿÿÿÿÿÿÿÿ".
+                prev = -1;
+                run = 0;
+                continue;
+            }
+            // Signature lines / dotted leaders: layout only, excluded from every noise statistic.
+            if (isFillerChar(cp)) {
+                prev = -1;
+                run = 0;
+                continue;
+            }
             st.total++;
 
             // max run

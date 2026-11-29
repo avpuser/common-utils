@@ -27,7 +27,10 @@ import java.io.InputStream;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -83,7 +86,34 @@ public class PdfTextExtractor {
      */
     private static final int MIN_NATIVE_TEXT_WITH_FULL_PAGE_RASTER = 400;
 
-    private enum PageVerdict {
+    /**
+     * A single font must draw at least this many glyphs before its own unmapped ratio is trusted
+     * (a couple of icon/bullet glyphs without ToUnicode must not force OCR).
+     */
+    static final int MIN_GLYPHS_PER_FONT_FOR_UNMAPPED_CHECK = 8;
+
+    /**
+     * If one font draws mostly glyphs without usable Unicode, PDFBox silently drops them from the
+     * extracted text (composite fonts) — e.g. a whole "result" column — while the page-level ratio
+     * stays low because names/units/references use a healthy font.
+     */
+    static final double MIN_FONT_UNMAPPED_RATIO = 0.90;
+
+    /**
+     * Blank-text page: any raster (or union of significant rasters) at/above this share of the page
+     * may be a pasted table/screenshot — prefer OCR over silently dropping the page.
+     * Stamps/signatures/logos are typically 1–7% of an A4 page.
+     */
+    static final float MIN_BLANK_PAGE_IMAGE_COVER_RATIO = 0.10f;
+
+    /**
+     * Blank-text page with images: a content stream this large is drawn content (vector-outlined
+     * text, charts, tables), not a decorative stamp page (those are a few hundred bytes).
+     */
+    static final int MIN_CONTENT_BYTES_VECTOR_PAGE_WITH_IMAGES = 4096;
+
+    /** Per-page decision of the native text-layer quality gate. */
+    public enum PageVerdict {
         READABLE,
         SPARSE_OK,
         EMPTY,
@@ -91,16 +121,45 @@ public class PdfTextExtractor {
     }
 
     /**
+     * Diagnostic result of one page: verdict and, for {@link PageVerdict#UNREADABLE}, a stable
+     * reason code with details (also written to logs).
+     */
+    public record PageReport(int pageNumber, PageVerdict verdict, String reason, int textLength) {
+    }
+
+    /**
+     * Full result of native extraction: {@link #text()} is exactly what {@link #extractTextFromPdfBytes}
+     * returns (empty ⇒ caller falls back to OCR); {@link #pages()} explains the decision.
+     */
+    public record ExtractionReport(Optional<String> text, List<PageReport> pages) {
+        public boolean nativeTextAccepted() {
+            return text.isPresent();
+        }
+
+        public List<String> rejectionReasons() {
+            return pages.stream()
+                    .filter(p -> p.verdict() == PageVerdict.UNREADABLE)
+                    .map(PageReport::reason)
+                    .toList();
+        }
+    }
+
+    private static Optional<String> extractTextFromDocument(PDDocument document) {
+        return analyzeDocument(document).text();
+    }
+
+    /**
      * Per-page extraction with readability gate.
-     * Returns empty when any page has damaged/suspicious text or visual content without usable text,
+     * Returns empty text when any page has damaged/suspicious text or visual content without usable text,
      * so callers can fall back to full-document OCR.
      */
-    private static Optional<String> extractTextFromDocument(PDDocument document) {
+    private static ExtractionReport analyzeDocument(PDDocument document) {
+        List<PageReport> pageReports = new ArrayList<>();
         try {
             int pageCount = document.getNumberOfPages();
             if (pageCount <= 0) {
                 logger.warn("PDF has no pages");
-                return Optional.empty();
+                return new ExtractionReport(Optional.empty(), pageReports);
             }
 
             PDFTextStripper stripper = new TenPowerAwareTextStripper();
@@ -119,6 +178,7 @@ public class PdfTextExtractor {
                 PageContentStats stats = PageContentStats.analyze(page);
 
                 PageVerdict verdict = evaluatePage(pageText, page, stats);
+                String reason = null;
                 switch (verdict) {
                     case READABLE:
                     case SPARSE_OK:
@@ -129,12 +189,14 @@ public class PdfTextExtractor {
                         emptyPages++;
                         break;
                     case UNREADABLE:
+                        reason = describeUnreadableReason(pageText, page, stats);
                         badPageNumbers.add(pageIndex);
-                        badReasons.add(describeUnreadableReason(pageText, page, stats));
+                        badReasons.add(reason);
                         break;
                     default:
                         throw new IllegalStateException("Unexpected verdict: " + verdict);
                 }
+                pageReports.add(new PageReport(pageIndex, verdict, reason, nativeTextLength(pageText)));
             }
 
             logger.info(
@@ -145,22 +207,22 @@ public class PdfTextExtractor {
                 logger.warn(
                         "PDF text quality gate failed — switching to OCR. badPages={}, reasons={}",
                         badPageNumbers, badReasons);
-                return Optional.empty();
+                return new ExtractionReport(Optional.empty(), pageReports);
             }
 
             if (acceptedPageTexts.isEmpty()) {
                 logger.info("PDF has no usable native text on any page — switching to OCR");
-                return Optional.empty();
+                return new ExtractionReport(Optional.empty(), pageReports);
             }
 
             String combined = acceptedPageTexts.stream()
                     .map(String::trim)
                     .filter(s -> !s.isEmpty())
                     .collect(Collectors.joining("\n\n"));
-            return combined.isEmpty() ? Optional.empty() : Optional.of(combined);
+            return new ExtractionReport(combined.isEmpty() ? Optional.empty() : Optional.of(combined), pageReports);
         } catch (IOException e) {
             logger.error("Failed to extract text from PDF document", e);
-            return Optional.empty();
+            return new ExtractionReport(Optional.empty(), pageReports);
         }
     }
 
@@ -172,6 +234,18 @@ public class PdfTextExtractor {
 
         // Drawn glyphs without ToUnicode — even if a readable remnant (footer) was extracted.
         if (hasSignificantUnmappedGlyphs(stats)) {
+            return PageVerdict.UNREADABLE;
+        }
+
+        // One font (e.g. the result column) has no usable Unicode: its glyphs vanish from the text
+        // while the rest of the page looks perfectly readable.
+        if (stats.hasFontWithoutUnicodeMapping()) {
+            return PageVerdict.UNREADABLE;
+        }
+
+        // Cyrillic decoded through a single-byte Latin code page (CP1251/KOI8 → Latin-1):
+        // "Ãåìîãëîáèí" passes language detection restricted to RU/EN as "English".
+        if (ReadableTextChecker.looksLikeLatin1Mojibake(pageText)) {
             return PageVerdict.UNREADABLE;
         }
 
@@ -226,6 +300,17 @@ public class PdfTextExtractor {
             return PageVerdict.UNREADABLE;
         }
 
+        // Partial-page raster (pasted table / screenshot / half-page scan) — never drop silently.
+        if (stats.blankPageImageCoverRatio() >= MIN_BLANK_PAGE_IMAGE_COVER_RATIO) {
+            return PageVerdict.UNREADABLE;
+        }
+
+        // Heavy vector content next to a small logo (e.g. text exported as outlines) — the image
+        // exemption above is meant for light stamp pages only.
+        if (stats.effectiveContentBytes() >= MIN_CONTENT_BYTES_VECTOR_PAGE_WITH_IMAGES) {
+            return PageVerdict.UNREADABLE;
+        }
+
         return PageVerdict.EMPTY;
     }
 
@@ -242,10 +327,27 @@ public class PdfTextExtractor {
             if (stats.hasFullPageRaster()) {
                 return "blank_text_with_full_page_raster";
             }
+            if (stats.blankPageImageCoverRatio() >= MIN_BLANK_PAGE_IMAGE_COVER_RATIO) {
+                return String.format(Locale.ROOT, "blank_text_with_partial_page_image(cover=%.2f)",
+                        stats.blankPageImageCoverRatio());
+            }
+            if (stats.effectiveContentBytes() >= MIN_CONTENT_BYTES_VECTOR_PAGE_WITH_IMAGES) {
+                return "blank_text_with_heavy_vector_content(bytes=" + stats.effectiveContentBytes() + ")";
+            }
             return "blank_text_with_drawn_content";
         }
         if (hasSignificantUnmappedGlyphs(stats)) {
-            return "unmapped_glyphs_ratio_high";
+            return String.format(Locale.ROOT, "unmapped_glyphs_ratio_high(unmapped=%d/%d)",
+                    stats.unmappedGlyphCount, stats.glyphCount);
+        }
+        if (stats.hasFontWithoutUnicodeMapping()) {
+            FontGlyphStats f = stats.worstUnmappedFont;
+            return "font_without_unicode_mapping(font=" + f.fontName
+                    + ", unmapped=" + f.unmapped + "/" + f.glyphs + ")";
+        }
+        if (ReadableTextChecker.looksLikeLatin1Mojibake(pageText)) {
+            return String.format(Locale.ROOT, "latin1_mojibake_text(latin1LetterRatio=%.2f)",
+                    ReadableTextChecker.latin1LetterRatio(pageText));
         }
         if (stats.hasFullPageRaster() && nativeTextLength(pageText) < MIN_NATIVE_TEXT_WITH_FULL_PAGE_RASTER) {
             return "short_native_text_with_full_page_raster";
@@ -318,10 +420,18 @@ public class PdfTextExtractor {
         final int contentStreamBytes;
         /** Sum of content-stream sizes of Form XObjects that were actually painted (per paint). */
         final long drawnFormContentBytes;
+        /** Largest single image area after clipping to the page box. */
+        final float maxClippedImageArea;
+        /**
+         * Font with the most unmapped glyphs among fonts that are (almost) entirely unmapped and draw
+         * enough glyphs to be trusted; null when every font has usable Unicode.
+         */
+        final FontGlyphStats worstUnmappedFont;
 
         private PageContentStats(int glyphCount, int unmappedGlyphCount,
                                  float maxImageDisplayArea, float unionSignificantImageArea,
-                                 float pageArea, int contentStreamBytes, long drawnFormContentBytes) {
+                                 float pageArea, int contentStreamBytes, long drawnFormContentBytes,
+                                 float maxClippedImageArea, FontGlyphStats worstUnmappedFont) {
             this.glyphCount = glyphCount;
             this.unmappedGlyphCount = unmappedGlyphCount;
             this.maxImageDisplayArea = maxImageDisplayArea;
@@ -329,6 +439,8 @@ public class PdfTextExtractor {
             this.pageArea = pageArea;
             this.contentStreamBytes = contentStreamBytes;
             this.drawnFormContentBytes = drawnFormContentBytes;
+            this.maxClippedImageArea = maxClippedImageArea;
+            this.worstUnmappedFont = worstUnmappedFont;
         }
 
         static PageContentStats analyze(PDPage page) throws IOException {
@@ -344,7 +456,35 @@ public class PdfTextExtractor {
                     axisAlignedRectUnionArea(probe.significantImageRects),
                     pageArea,
                     contentStreamBytes,
-                    probe.drawnFormContentBytes);
+                    probe.drawnFormContentBytes,
+                    probe.maxClippedImageArea,
+                    worstUnmappedFont(probe.fontStats.values()));
+        }
+
+        private static FontGlyphStats worstUnmappedFont(Iterable<FontGlyphStats> fonts) {
+            FontGlyphStats worst = null;
+            for (FontGlyphStats f : fonts) {
+                if (f.glyphs < MIN_GLYPHS_PER_FONT_FOR_UNMAPPED_CHECK
+                        || (double) f.unmapped / f.glyphs < MIN_FONT_UNMAPPED_RATIO) {
+                    continue;
+                }
+                if (worst == null || f.unmapped > worst.unmapped) {
+                    worst = f;
+                }
+            }
+            return worst;
+        }
+
+        boolean hasFontWithoutUnicodeMapping() {
+            return worstUnmappedFont != null;
+        }
+
+        /** Image coverage used for blank-text pages: max(single clipped image, union of significant images). */
+        float blankPageImageCoverRatio() {
+            if (pageArea <= 0f) {
+                return 0f;
+            }
+            return Math.max(maxClippedImageArea, unionSignificantImageArea) / pageArea;
         }
 
         double unmappedGlyphRatio() {
@@ -363,6 +503,17 @@ public class PdfTextExtractor {
                 return true;
             }
             return (unionSignificantImageArea / pageArea) >= MIN_PAGE_IMAGE_COVER_RATIO;
+        }
+    }
+
+    /** Glyph counters of one font on one page. */
+    static final class FontGlyphStats {
+        final String fontName;
+        int glyphs;
+        int unmapped;
+
+        FontGlyphStats(String fontName) {
+            this.fontName = fontName;
         }
     }
 
@@ -439,8 +590,11 @@ public class PdfTextExtractor {
         private int glyphCount;
         private int unmappedGlyphCount;
         private float maxImageDisplayArea;
+        private float maxClippedImageArea;
         private long drawnFormContentBytes;
         private final List<float[]> significantImageRects = new ArrayList<>();
+        /** Keyed by font dictionary identity (same font object ⇒ same stats). */
+        private final Map<Object, FontGlyphStats> fontStats = new IdentityHashMap<>();
 
         private ContentProbe(PDPage page, PDRectangle pageBox, float pageArea) {
             super(page);
@@ -452,8 +606,16 @@ public class PdfTextExtractor {
         protected void showGlyph(Matrix textRenderingMatrix, PDFont font, int code, Vector displacement)
                 throws IOException {
             glyphCount++;
-            if (!hasUsableUnicode(font, code)) {
+            boolean mapped = hasUsableUnicode(font, code);
+            if (!mapped) {
                 unmappedGlyphCount++;
+            }
+            Object key = font == null ? ContentProbe.class : font.getCOSObject();
+            FontGlyphStats f = fontStats.computeIfAbsent(key,
+                    k -> new FontGlyphStats(font == null ? "<null>" : String.valueOf(font.getName())));
+            f.glyphs++;
+            if (!mapped) {
+                f.unmapped++;
             }
         }
 
@@ -492,6 +654,7 @@ public class PdfTextExtractor {
                 return;
             }
             float clippedArea = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1]);
+            maxClippedImageArea = Math.max(maxClippedImageArea, clippedArea);
             if (clippedArea / pageArea >= MIN_SIGNIFICANT_IMAGE_RATIO) {
                 significantImageRects.add(clipped);
             }
@@ -689,11 +852,19 @@ public class PdfTextExtractor {
      * Извлечение текста из PDF-документа по байтам (например, из MultipartFile)
      */
     public static Optional<String> extractTextFromPdfBytes(byte[] pdfBytes) {
+        return analyzePdfBytes(pdfBytes).text();
+    }
+
+    /**
+     * Same extraction and quality gate as {@link #extractTextFromPdfBytes}, plus the per-page
+     * verdicts and rejection reasons (for diagnostics and regression tests).
+     */
+    public static ExtractionReport analyzePdfBytes(byte[] pdfBytes) {
         try (PDDocument document = Loader.loadPDF(pdfBytes)) {
-            return extractTextFromDocument(document);
+            return analyzeDocument(document);
         } catch (IOException e) {
             logger.error("Failed to load PDF from byte array", e);
-            return Optional.empty();
+            return new ExtractionReport(Optional.empty(), List.of());
         }
     }
 

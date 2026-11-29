@@ -484,6 +484,82 @@ class ReadableTextCheckerTest {
         assertFalse(ReadableTextChecker.looksLikeCleanSparseText("12.05.2024 08:30"));
     }
 
+    // ========== B7: layout fillers are not noise ==========
+
+    private static final String SIGNATURE_PAGE = """
+            Пациент: Тестовый Пациент Петрович Пол: М
+            Дата рождения: 01.01.1986 (40 г.) № заявки: 3001259910
+            Дата выполнения: 01.02.2026 13:47
+            Исследование выполнил: Главный врач, зав. КДЛ Тестов Т. Т. Подпись: _________________
+            """;
+
+    @Test
+    void signatureUnderscoreLine_ShouldNotMakeShortPageGibberish() {
+        assertTrue(ReadableTextChecker.looksLikeReadableText(SIGNATURE_PAGE));
+        assertFalse(ReadableTextChecker.looksLikeGibberish(SIGNATURE_PAGE));
+    }
+
+    @Test
+    void dottedLeadersAndRules_ShouldNotMakeTextGibberish() {
+        String text = """
+                Глюкоза .............................. 5,1 ммоль/л 3,9 - 6,1
+                Креатинин ............................ 84 мкмоль/л 62 - 106
+                ==========================================================
+                ----------------------------------------------------------
+                """;
+        assertTrue(ReadableTextChecker.looksLikeReadableText(text));
+    }
+
+    @Test
+    void columnOfIdenticalMarksOnSeparateLines_ShouldNotCountAsNoiseRun() {
+        String marks = "✔\n".repeat(14);
+        String text = "Биохимический анализ крови\n" + marks
+                + "Глюкоза 5,1 ммоль/л 3,9 - 6,1\nКреатинин 84 мкмоль/л 62 - 106\nМочевина 5,4 ммоль/л 2,8 - 7,2";
+        assertTrue(ReadableTextChecker.looksLikeReadableText(text));
+    }
+
+    @Test
+    void longRunOfSameNonFillerCharWithoutWhitespace_IsStillGibberish() {
+        String text = "Глюкоза 5,1 ммоль/л " + "ÿ".repeat(20) + " Креатинин 84 мкмоль/л";
+        assertTrue(ReadableTextChecker.looksLikeGibberish(text));
+    }
+
+    @Test
+    void fillerOnlyText_IsNotReadable() {
+        assertFalse(ReadableTextChecker.looksLikeReadableText("______________________________"));
+        assertFalse(ReadableTextChecker.looksLikeCleanSparseText("........................"));
+    }
+
+    // ========== B2: CP1251/KOI8 decoded as Latin-1 ==========
+
+    @Test
+    void cp1251DecodedAsLatin1_ShouldBeDetectedAsMojibake() throws Exception {
+        String original = "Гемоглобин 147 г/л 130 - 160\nГлюкоза 5,8 ммоль/л 3,9 - 6,1\nХолестерин общий 6,3 ммоль/л < 5,2";
+        String mojibake = new String(original.getBytes("windows-1251"), "windows-1252");
+        assertTrue(mojibake.contains("Ãåìîãëîáèí"));
+        // The pre-existing check accepts it ("English") — this is exactly why the new check exists.
+        assertTrue(ReadableTextChecker.looksLikeReadableText(mojibake));
+        assertTrue(ReadableTextChecker.looksLikeLatin1Mojibake(mojibake));
+        assertTrue(ReadableTextChecker.latin1LetterRatio(mojibake) > 0.9);
+    }
+
+    @Test
+    void koi8rAndUtf8DecodedAsCp1252_ShouldBeDetectedAsMojibake() throws Exception {
+        String original = "Креатинин 84 мкмоль/л 62 - 106, Мочевина 5,4 ммоль/л 2,8 - 7,2";
+        assertTrue(ReadableTextChecker.looksLikeLatin1Mojibake(new String(original.getBytes("KOI8-R"), "windows-1252")));
+        assertTrue(ReadableTextChecker.looksLikeLatin1Mojibake(new String(original.getBytes("UTF-8"), "windows-1252")));
+    }
+
+    @Test
+    void normalRussianEnglishAndGermanText_IsNotMojibake() {
+        assertFalse(ReadableTextChecker.looksLikeLatin1Mojibake("Гемоглобин 147 г/л 130 - 160, Креатинин 84 µmol/L, 37,0 °C ± 0,5"));
+        assertFalse(ReadableTextChecker.looksLikeLatin1Mojibake("Glucose 5.1 mmol/L 3.9 - 6.1; Creatinine 84 µmol/L"));
+        assertFalse(ReadableTextChecker.looksLikeLatin1Mojibake(
+                "Partnerlabor: Müller-Lüdenscheid Labordiagnostik GmbH, Zürich · Analyse für Ärzte. Glukose 5,1 mmol/l"));
+        assertFalse(ReadableTextChecker.looksLikeLatin1Mojibake("Café Müller"), "too few letters to judge");
+        assertFalse(ReadableTextChecker.looksLikeLatin1Mojibake(null));
+    }
+
     @Test
     void looksLikeCleanSparseText_ShouldReturnFalse_ForBlankAndGibberish() {
         assertFalse(ReadableTextChecker.looksLikeCleanSparseText(null));
