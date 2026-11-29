@@ -14,6 +14,7 @@ import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImage;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.pdfbox.text.TextPosition;
 import org.apache.pdfbox.util.Matrix;
 import org.apache.pdfbox.util.Vector;
 import org.slf4j.Logger;
@@ -102,7 +103,7 @@ public class PdfTextExtractor {
                 return Optional.empty();
             }
 
-            PDFTextStripper stripper = new PDFTextStripper();
+            PDFTextStripper stripper = new TenPowerAwareTextStripper();
 
             List<String> acceptedPageTexts = new ArrayList<>();
             List<Integer> badPageNumbers = new ArrayList<>();
@@ -570,6 +571,89 @@ public class PdfTextExtractor {
 
         @Override
         public void shadingFill(COSName shadingName) {
+        }
+    }
+
+    /**
+     * PDFTextStripper that rewrites geometrically raised digits after a literal base {@code 10}
+     * into {@code 10^…} (multi-digit and signed exponents). Flat numbers and non-base-10
+     * raised markers are left unchanged.
+     */
+    static final class TenPowerAwareTextStripper extends PDFTextStripper {
+        private List<TextPosition> pending = List.of();
+        /** PDFBox-normalized text for {@link #pending} when a trailing {@code 10} is held. */
+        private String pendingOriginalText = "";
+
+        TenPowerAwareTextStripper() throws IOException {
+            super();
+        }
+
+        @Override
+        protected void writeString(String text, List<TextPosition> textPositions) throws IOException {
+            if (pending.isEmpty() && !TenPowerSuperscriptRewriter.mayNeedRewrite(textPositions)) {
+                // Keep PDFBox's own string (spacing/normalization) when no 10^N fix applies.
+                super.writeString(text, textPositions);
+                return;
+            }
+            List<TextPosition> combined = new ArrayList<>(pending.size() + textPositions.size());
+            combined.addAll(pending);
+            combined.addAll(textPositions);
+            String originalCombined = pendingOriginalText + text;
+            TenPowerSuperscriptRewriter.Result result = TenPowerSuperscriptRewriter.rewrite(combined);
+            if (!result.pending().isEmpty()) {
+                if (!result.text().isEmpty()) {
+                    super.writeString(result.text(), textPositions);
+                }
+                pending = result.pending();
+                // Hold PDFBox's original trailing "10" (not a glyph rebuild) until exponent or flush.
+                pendingOriginalText = text.endsWith("10") ? text.substring(text.length() - 2) : text;
+                return;
+            }
+            pending = List.of();
+            pendingOriginalText = "";
+            if (result.text().isEmpty()) {
+                return;
+            }
+            // Caret inserted → rewritten; otherwise keep PDFBox normalization (e.g. plain trailing 10).
+            super.writeString(result.text().indexOf('^') >= 0 ? result.text() : originalCombined, textPositions);
+        }
+
+        @Override
+        protected void writeWordSeparator() throws IOException {
+            flushPending();
+            super.writeWordSeparator();
+        }
+
+        @Override
+        protected void writeLineSeparator() throws IOException {
+            flushPending();
+            super.writeLineSeparator();
+        }
+
+        @Override
+        protected void writeParagraphEnd() throws IOException {
+            flushPending();
+            super.writeParagraphEnd();
+        }
+
+        @Override
+        protected void writePageEnd() throws IOException {
+            flushPending();
+            super.writePageEnd();
+        }
+
+        private void flushPending() throws IOException {
+            if (pending.isEmpty()) {
+                return;
+            }
+            String flushed = !pendingOriginalText.isEmpty()
+                    ? pendingOriginalText
+                    : TenPowerSuperscriptRewriter.flush(pending);
+            pending = List.of();
+            pendingOriginalText = "";
+            if (!flushed.isEmpty()) {
+                super.writeString(flushed, List.of());
+            }
         }
     }
 
