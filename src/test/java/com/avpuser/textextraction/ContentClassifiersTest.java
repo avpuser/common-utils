@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Font;
+import java.awt.FontMetrics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.geom.Path2D;
@@ -121,8 +122,81 @@ class ContentClassifiersTest {
     }
 
     @Test
+    void inlineValueInkBoxExcludesWhiteMargin() {
+        BufferedImage img = white(400, 48);
+        Graphics2D g = img.createGraphics();
+        g.setColor(Color.BLACK);
+        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 22));
+        g.drawString("24.99", 8, 32);
+        g.dispose();
+        RasterTextDetector.Result r = RasterTextDetector.analyzeInlineValue(img);
+        assertTrue(r.textLike(), r.toString());
+        assertTrue(r.hasInkBounds(), r.toString());
+        assertTrue(r.inkX1() < 0.5f, () -> "printed ink must not span the white padding, inkX1=" + r.inkX1());
+        assertTrue(r.inkX1() - r.inkX0() < 0.45f, r.toString());
+    }
+
+    @Test
+    void singleDigitIsAnInlineValueButNotAPastedTable() {
+        BufferedImage img = textImage(140, 40, Color.BLACK, "8");
+        RasterTextDetector.Result strict = RasterTextDetector.analyze(img);
+        RasterTextDetector.Result inline = RasterTextDetector.analyzeInlineValue(img);
+        assertFalse(strict.textLike(), strict.toString());
+        assertTrue(inline.textLike(), inline.toString());
+    }
+
+    @Test
+    void signatureStrokeIsNotAnInlineValue() {
+        BufferedImage img = white(320, 80);
+        Graphics2D g = img.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setColor(new Color(25, 25, 25));
+        g.setStroke(new BasicStroke(3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        Path2D.Float p = new Path2D.Float();
+        p.moveTo(16, 56);
+        p.curveTo(48, 8, 80, 72, 112, 36);
+        p.curveTo(144, 4, 176, 70, 210, 40);
+        p.curveTo(240, 16, 270, 64, 304, 28);
+        g.draw(p);
+        g.dispose();
+        assertFalse(RasterTextDetector.analyzeInlineValue(img).textLike());
+    }
+
+    @Test
     void blankAndTinyImagesAreNotTextLike() {
         assertFalse(RasterTextDetector.analyze(white(800, 300)).textLike());
         assertEquals("too_small", RasterTextDetector.analyze(white(20, 6)).why());
+    }
+
+    @Test
+    void tightSingleDigitIsAnInlineValueButTooSmallForABlankPage() {
+        BufferedImage img = tightDigit("5");
+        assertTrue(img.getWidth() < 24, "width=" + img.getWidth());
+        assertTrue(img.getWidth() >= 8, "width=" + img.getWidth());
+        assertEquals("too_small", RasterTextDetector.analyze(img).why(), "blank-page detector keeps its 24 px floor");
+        RasterTextDetector.Result inline = RasterTextDetector.analyzeInlineValue(img);
+        assertTrue(inline.textLike(), inline.toString());
+        assertEquals("too_small", RasterTextDetector.analyzeInlineValue(white(7, 16)).why());
+    }
+
+    /** One digit, almost no side padding. Vertical padding keeps the ink band inside the line test. */
+    private static BufferedImage tightDigit(String value) {
+        Font font = new Font(Font.SANS_SERIF, Font.BOLD, 17);
+        BufferedImage probe = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB);
+        Graphics2D pg = probe.createGraphics();
+        pg.setFont(font);
+        FontMetrics fm = pg.getFontMetrics();
+        int w = fm.stringWidth(value) + 2;
+        int h = fm.getHeight() + 6;
+        pg.dispose();
+        BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = img.createGraphics();
+        g.setColor(Color.WHITE);
+        g.fillRect(0, 0, w, h);
+        g.setColor(Color.BLACK);
+        g.setFont(font);
+        g.drawString(value, 1, 3 + fm.getAscent());
+        g.dispose();
+        return img;
     }
 }

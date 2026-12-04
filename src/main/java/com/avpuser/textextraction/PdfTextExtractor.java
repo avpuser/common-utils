@@ -110,6 +110,33 @@ public class PdfTextExtractor {
     static final int MIN_CONTENT_BYTES_VECTOR_PAGE_WITH_IMAGES = 4096;
 
     /**
+     * A result painted as its own raster inside an otherwise readable row: one text line tall,
+     * sitting in the gap between neighbouring columns. Logos, seals and signatures are taller,
+     * colored, or a single stroke, and must not send the page to OCR by themselves.
+     */
+    static final float MIN_INLINE_RASTER_CELL_HEIGHT_PT = 6f;
+    static final float MAX_INLINE_RASTER_CELL_HEIGHT_PT = 22f;
+    static final float MIN_INLINE_RASTER_CELL_WIDTH_PT = 6f;
+    static final float MAX_INLINE_RASTER_CELL_WIDTH_PT = 180f;
+    /** Neighbouring text on the same row must lie within this distance of the cell. */
+    static final float MAX_INLINE_RASTER_CELL_TEXT_GAP_PT = 160f;
+    /** Glyphs may graze the cell edge and still count as the neighbouring column. */
+    static final float MAX_INLINE_RASTER_CELL_GLYPH_OVERLAP_PT = 2.5f;
+    /**
+     * Extracted glyphs must cover this fraction of the printed ink width inside the cell.
+     * White padding is ignored. A shorter overlay ("24" over ink "24.99") stays below this
+     * and the cell still goes to OCR.
+     */
+    static final float MIN_INLINE_RASTER_CELL_INK_COVERAGE = 0.85f;
+    /**
+     * Widest hole inside the printed-ink span that still counts as covered. A missing dot,
+     * minus or digit is a hole of about 1.4 pt or more; a complete overlay leaves well under 1 pt.
+     * A glyph box wide enough to paint across the whole missing mark leaves no hole, and this
+     * check cannot see it.
+     */
+    static final float MAX_UNCOVERED_INLINE_INK_GAP_PT = 1f;
+
+    /**
      * A page whose glyphs jump back to the left on the same baseline at least this many times was drawn
      * out of reading order (e.g. DevExpress XtraReports draws table cells right-to-left). Such a page
      * is re-extracted with {@code sortByPosition=true}; all other pages keep content-stream order.
@@ -312,6 +339,12 @@ public class PdfTextExtractor {
             return PageVerdict.UNREADABLE;
         }
 
+        // A readable row whose result (or another column) is a small text raster is incomplete:
+        // the name, reference and unit survive, the painted value does not.
+        if (stats.inlineRasterValueCell() != null) {
+            return PageVerdict.UNREADABLE;
+        }
+
         if (ReadableTextChecker.looksLikeReadableText(pageText)) {
             return PageVerdict.READABLE;
         }
@@ -424,6 +457,10 @@ public class PdfTextExtractor {
         if (stats.hasFullPageRaster() && nativeTextLength(pageText) < MIN_NATIVE_TEXT_WITH_FULL_PAGE_RASTER) {
             return "short_native_text_with_full_page_raster";
         }
+        DrawnImage rasterCell = stats.inlineRasterValueCell();
+        if (rasterCell != null) {
+            return inlineRasterValueCellReason(rasterCell);
+        }
         if (ReadableTextChecker.looksLikeCleanSparseText(pageText)
                 && stats.effectiveContentBytes() >= MIN_CONTENT_BYTES_SPARSE_MISMATCH) {
             return "sparse_text_mismatched_to_page_content";
@@ -432,6 +469,15 @@ public class PdfTextExtractor {
             return "gibberish_or_undetectable_language";
         }
         return "low_quality_extracted_text";
+    }
+
+    private static String inlineRasterValueCellReason(DrawnImage cell) {
+        RasterTextDetector.Result detection = cell.detection;
+        return String.format(Locale.ROOT,
+                "native_text_with_raster_value_cell(w=%.1f,h=%.1f,lines=%d,why=%s)",
+                cell.x1 - cell.x0, cell.y1 - cell.y0,
+                detection == null ? -1 : detection.textLines(),
+                detection == null ? "unknown" : detection.why());
     }
 
     /** "12,4", "< 41", "-2,3": a line holding only one number (column-ordered streams produce runs of them). */
@@ -550,20 +596,29 @@ public class PdfTextExtractor {
          * enough glyphs to be trusted; null when every font has usable Unicode.
          */
         final FontGlyphStats worstUnmappedFont;
-        /** Images actually painted on the page (classified lazily, only for blank-text pages). */
+        /** Images actually painted on the page (classified lazily). */
         final List<DrawnImage> drawnImages;
         /** Glyphs drawn in an invisible render mode (included in {@link #glyphCount}). */
         final int invisibleGlyphCount;
+        /**
+         * Glyph boxes that reach the extracted text, in page space: {x0, x1, y0, y1}.
+         * Invisible render mode is included: the stripper keeps it, so a cell covered by it is not missing.
+         * Whitespace is omitted.
+         */
+        final List<float[]> extractedGlyphBoxes;
         /** Private Use Area characters in the extracted text that could not be restored (set after extraction). */
         int unresolvedPrivateUseChars;
         private boolean textLikeImageResolved;
         private DrawnImage textLikeImage;
+        private boolean inlineRasterValueCellResolved;
+        private DrawnImage inlineRasterValueCell;
 
         private PageContentStats(int glyphCount, int unmappedGlyphCount,
                                  float maxImageDisplayArea, float unionSignificantImageArea,
                                  float pageArea, int contentStreamBytes, long drawnFormContentBytes,
                                  float maxClippedImageArea, FontGlyphStats worstUnmappedFont,
-                                 List<DrawnImage> drawnImages, int invisibleGlyphCount) {
+                                 List<DrawnImage> drawnImages, int invisibleGlyphCount,
+                                 List<float[]> extractedGlyphBoxes) {
             this.glyphCount = glyphCount;
             this.unmappedGlyphCount = unmappedGlyphCount;
             this.maxImageDisplayArea = maxImageDisplayArea;
@@ -575,6 +630,7 @@ public class PdfTextExtractor {
             this.worstUnmappedFont = worstUnmappedFont;
             this.drawnImages = drawnImages;
             this.invisibleGlyphCount = invisibleGlyphCount;
+            this.extractedGlyphBoxes = extractedGlyphBoxes;
         }
 
         /**
@@ -608,7 +664,8 @@ public class PdfTextExtractor {
                     probe.maxClippedImageArea,
                     worstUnmappedFont(probe.fontStats.values()),
                     probe.drawnImages,
-                    probe.invisibleGlyphCount);
+                    probe.invisibleGlyphCount,
+                    probe.extractedGlyphBoxes);
         }
 
         private static FontGlyphStats worstUnmappedFont(Iterable<FontGlyphStats> fonts) {
@@ -646,6 +703,127 @@ public class PdfTextExtractor {
                 }
             }
             return textLikeImage;
+        }
+
+        /**
+         * A line-sized text raster sitting in a gap of a readable row (the result cell is a picture,
+         * the neighbouring columns are text). Each paint is judged by its own position. Pixel analysis
+         * is cached per image object, so an earlier draw of the same XObject does not hide a later cell.
+         * Null when every paint is a logo, seal, signature, or its printed ink is already covered
+         * by extracted text.
+         */
+        DrawnImage inlineRasterValueCell() {
+            if (!inlineRasterValueCellResolved) {
+                inlineRasterValueCellResolved = true;
+                inlineRasterValueCell = findInlineRasterValueCell();
+            }
+            return inlineRasterValueCell;
+        }
+
+        private DrawnImage findInlineRasterValueCell() {
+            Map<Object, RasterTextDetector.Result> inkByImage = new IdentityHashMap<>();
+            for (DrawnImage d : drawnImages) {
+                float w = d.x1 - d.x0;
+                float h = d.y1 - d.y0;
+                if (h < MIN_INLINE_RASTER_CELL_HEIGHT_PT || h > MAX_INLINE_RASTER_CELL_HEIGHT_PT
+                        || w < MIN_INLINE_RASTER_CELL_WIDTH_PT || w > MAX_INLINE_RASTER_CELL_WIDTH_PT) {
+                    continue;
+                }
+                if (!hasTextOnBothSides(d, h)) {
+                    continue;
+                }
+                RasterTextDetector.Result detection = inkByImage.get(d.identity);
+                if (detection == null) {
+                    detection = RasterTextDetector.analyzeInlineValue(d.image);
+                    inkByImage.put(d.identity, detection);
+                }
+                d.detection = detection;
+                if (detection.textLike() && !printedInkCoveredByExtractedText(d, detection)) {
+                    return d;
+                }
+            }
+            return null;
+        }
+
+        /** Neighbouring columns on this baseline, within {@link #MAX_INLINE_RASTER_CELL_TEXT_GAP_PT}. */
+        private boolean hasTextOnBothSides(DrawnImage image, float height) {
+            float bestLeft = Float.MAX_VALUE;
+            float bestRight = Float.MAX_VALUE;
+            for (float[] g : extractedGlyphBoxes) {
+                float overlapY = Math.min(image.y1, g[3]) - Math.max(image.y0, g[2]);
+                if (overlapY < 0.45f * height) {
+                    continue;
+                }
+                float leftGap = image.x0 - g[1];
+                if (leftGap >= -MAX_INLINE_RASTER_CELL_GLYPH_OVERLAP_PT && leftGap < bestLeft) {
+                    bestLeft = leftGap;
+                }
+                float rightGap = g[0] - image.x1;
+                if (rightGap >= -MAX_INLINE_RASTER_CELL_GLYPH_OVERLAP_PT && rightGap < bestRight) {
+                    bestRight = rightGap;
+                }
+            }
+            return bestLeft <= MAX_INLINE_RASTER_CELL_TEXT_GAP_PT
+                    && bestRight <= MAX_INLINE_RASTER_CELL_TEXT_GAP_PT;
+        }
+
+        /**
+         * True when extracted glyphs cover the printed ink. White padding is not ink, so a full
+         * value can be narrower than the JPEG and still count. Bitmap y grows downward; for an
+         * upright paint, y1 is the top of the image. Coverage must reach
+         * {@link #MIN_INLINE_RASTER_CELL_INK_COVERAGE}, and the widest uncovered slice of the ink
+         * span must be at most {@link #MAX_UNCOVERED_INLINE_INK_GAP_PT}.
+         */
+        private boolean printedInkCoveredByExtractedText(DrawnImage image, RasterTextDetector.Result detection) {
+            if (detection == null || !detection.hasInkBounds()) {
+                return false;
+            }
+            float width = image.x1 - image.x0;
+            float height = image.y1 - image.y0;
+            float inkX0 = image.x0 + detection.inkX0() * width;
+            float inkX1 = image.x0 + detection.inkX1() * width;
+            float inkTop = image.y1 - detection.inkY0() * height;
+            float inkBottom = image.y1 - detection.inkY1() * height;
+            float inkW = inkX1 - inkX0;
+            float inkH = inkTop - inkBottom;
+            if (inkW < 0.5f || inkH < 0.5f) {
+                return false;
+            }
+            List<float[]> spans = new ArrayList<>();
+            for (float[] g : extractedGlyphBoxes) {
+                float overlapY = Math.min(g[3], inkTop) - Math.max(g[2], inkBottom);
+                if (overlapY < 0.45f * inkH) {
+                    continue;
+                }
+                float start = Math.max(g[0], inkX0);
+                float end = Math.min(g[1], inkX1);
+                if (end - start > 0.05f) {
+                    spans.add(new float[]{start, end});
+                }
+            }
+            if (spans.isEmpty()) {
+                return false;
+            }
+            spans.sort((a, b) -> Float.compare(a[0], b[0]));
+            float covered = 0f;
+            float maxGap = Math.max(0f, spans.get(0)[0] - inkX0);
+            float cur0 = spans.get(0)[0];
+            float cur1 = spans.get(0)[1];
+            for (int i = 1; i < spans.size(); i++) {
+                float[] span = spans.get(i);
+                if (span[0] <= cur1) {
+                    cur1 = Math.max(cur1, span[1]);
+                } else {
+                    covered += cur1 - cur0;
+                    maxGap = Math.max(maxGap, span[0] - cur1);
+                    cur0 = span[0];
+                    cur1 = span[1];
+                }
+            }
+            covered += cur1 - cur0;
+            maxGap = Math.max(maxGap, inkX1 - cur1);
+            return covered / inkW >= MIN_INLINE_RASTER_CELL_INK_COVERAGE
+                    && maxGap <= MAX_UNCOVERED_INLINE_INK_GAP_PT;
         }
 
         boolean hasFontWithoutUnicodeMapping() {
@@ -690,12 +868,21 @@ public class PdfTextExtractor {
         final PDImage image;
         final Object identity;
         final float clippedArea;
+        /** Axis-aligned box of the paint, clipped to the page, in page space. */
+        final float x0;
+        final float y0;
+        final float x1;
+        final float y1;
         RasterTextDetector.Result detection;
 
-        DrawnImage(PDImage image, float clippedArea) {
+        DrawnImage(PDImage image, float clippedArea, float x0, float y0, float x1, float y1) {
             this.image = image;
             this.identity = image instanceof PDImageXObject x ? x.getCOSObject() : image;
             this.clippedArea = clippedArea;
+            this.x0 = x0;
+            this.y0 = y0;
+            this.x1 = x1;
+            this.y1 = y1;
         }
     }
 
@@ -793,6 +980,8 @@ public class PdfTextExtractor {
         /** Cached "provably decorative" decision for unmapped glyph codes, per font. */
         private final Map<Object, Map<Integer, Boolean>> decorativeGlyphs = new IdentityHashMap<>();
         private final List<DrawnImage> drawnImages = new ArrayList<>();
+        /** Mapped non-blank glyph boxes that reach the extracted text: {x0, x1, y0, y1}. */
+        private final List<float[]> extractedGlyphBoxes = new ArrayList<>();
         private final GlyphVisibility.OptionalContentTracker optionalContent;
         private int invisibleGlyphCount;
 
@@ -829,6 +1018,9 @@ public class PdfTextExtractor {
             boolean mapped = hasUsableUnicode(font, code);
             if (!mapped) {
                 unmappedGlyphCount++;
+            } else {
+                // Invisible render mode is kept by the stripper, so those glyphs are already in the text.
+                recordExtractedGlyphBox(font, code, textRenderingMatrix, displacement);
             }
             Object key = font == null ? ContentProbe.class : font.getCOSObject();
             FontGlyphStats f = fontStats.computeIfAbsent(key,
@@ -865,6 +1057,37 @@ public class PdfTextExtractor {
             }
         }
 
+        private void recordExtractedGlyphBox(PDFont font, int code, Matrix textRenderingMatrix, Vector displacement) {
+            if (font == null || textRenderingMatrix == null) {
+                return;
+            }
+            try {
+                String unicode = font.toUnicode(code);
+                if (unicode == null || isBlankUnicode(unicode)) {
+                    return;
+                }
+            } catch (Exception e) {
+                return;
+            }
+            float advance = displacement == null ? 0f : Math.max(0f, displacement.getX());
+            if (advance < 0.01f) {
+                return;
+            }
+            float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+            float[][] corners = {{0f, -0.25f}, {advance, -0.25f}, {0f, 1f}, {advance, 1f}};
+            for (float[] c : corners) {
+                Point2D.Float p = textRenderingMatrix.transformPoint(c[0], c[1]);
+                minX = Math.min(minX, p.x);
+                maxX = Math.max(maxX, p.x);
+                minY = Math.min(minY, p.y);
+                maxY = Math.max(maxY, p.y);
+            }
+            if (maxX - minX < 0.2f || maxY - minY < 0.2f) {
+                return;
+            }
+            extractedGlyphBoxes.add(new float[]{minX, maxX, minY, maxY});
+        }
+
         private static boolean isBlankUnicode(String unicode) {
             return unicode.codePoints().allMatch(cp -> Character.isWhitespace(cp) || Character.isISOControl(cp)
                     || Character.getType(cp) == Character.FORMAT || cp == 0x00A0 || cp == 0x2007 || cp == 0x202F);
@@ -891,7 +1114,7 @@ public class PdfTextExtractor {
             }
             float clippedArea = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1]);
             maxClippedImageArea = Math.max(maxClippedImageArea, clippedArea);
-            drawnImages.add(new DrawnImage(image, clippedArea));
+            drawnImages.add(new DrawnImage(image, clippedArea, clipped[0], clipped[1], clipped[2], clipped[3]));
             if (clippedArea / pageArea >= MIN_SIGNIFICANT_IMAGE_RATIO) {
                 significantImageRects.add(clipped);
             }

@@ -5,62 +5,111 @@ import org.apache.pdfbox.pdmodel.graphics.image.PDImage;
 import java.awt.image.BufferedImage;
 
 /**
- * Cheap, local test whether a raster drawn on a page <b>without native text</b> looks like printed
- * text (a pasted result table, a screenshot, a scanned note) rather than decoration (seal, signature,
- * logo). Used only for such pages, so the cost is paid rarely; no OCR involved.
+ * Cheap, local test whether a raster looks like printed text (a pasted result table, a screenshot,
+ * a scanned note, a single result cell) rather than decoration (seal, signature, logo). No OCR.
  *
- * <p>Printed lab text is dark, achromatic ink arranged in horizontal lines of many small separate
- * marks (characters). Seals and logos are mostly colored ink; signatures are one or two connected
- * strokes. Long horizontal/vertical rules (table grid) are removed before line detection.
+ * <p>Printed lab text is dark, achromatic ink arranged in horizontal lines of small separate marks
+ * (characters). Seals and logos are mostly colored ink; signatures are one or two connected strokes.
+ * Long horizontal/vertical rules (table grid) are removed before line detection.
  * When the image cannot be decoded or is a stencil mask (typical for black-and-white scans),
  * the answer is conservative: text-like.</p>
+ *
+ * <p>{@link #analyze(PDImage)} is the strict test used on pages that have no native text (a pasted
+ * table must show several characters). {@link #analyzeInlineValue(PDImage)} is the same ink test
+ * with a lower mark count, for a result cell that may be only one digit.</p>
  */
 final class RasterTextDetector {
 
-    record Result(boolean textLike, int textLines, String why) {
+    /**
+     * {@code inkX0}/{@code inkY0}/{@code inkX1}/{@code inkY1} are the printed-ink box as fractions of
+     * the bitmap. Bitmap y grows downward, so y0 is the top of the ink. All {@code -1} when unknown.
+     * White padding is outside this box; the full image width is not the value.
+     */
+    record Result(boolean textLike, int textLines, String why,
+                  float inkX0, float inkY0, float inkX1, float inkY1) {
+        static Result withoutInk(boolean textLike, int textLines, String why) {
+            return new Result(textLike, textLines, why, -1f, -1f, -1f, -1f);
+        }
+
+        boolean hasInkBounds() {
+            return inkX1 > inkX0 && inkY1 > inkY0;
+        }
     }
 
     /** Downscale target: enough to keep 8–10 px characters of an A4-width screenshot. */
     private static final int MAX_SIDE = 1600;
     private static final int MIN_WIDTH_PX = 24;
     private static final int MIN_HEIGHT_PX = 8;
+    /**
+     * A single result digit cropped to its ink is narrower than {@link #MIN_WIDTH_PX}.
+     * That floor still applies to pasted tables on blank pages. Inline cells use this one.
+     */
+    private static final int MIN_INLINE_WIDTH_PX = 8;
+    private static final int MIN_INLINE_HEIGHT_PX = 8;
     private static final int DARK_LUMA = 128;
     private static final int ACHROMATIC_CHROMA = 70;
     private static final int COLOR_CHROMA = 70;
     private static final int COLOR_MAX_LUMA = 230;
     private static final double RULE_SHARE = 0.6;
     private static final int MIN_MARKS_SINGLE_LINE = 5;
+    /** A result cell may be a single digit ("5") or a short token ("18,4"). */
+    private static final int MIN_MARKS_INLINE_VALUE = 1;
     private static final int MIN_MARKS_PER_LINE = 3;
 
     private RasterTextDetector() {
     }
 
     static Result analyze(PDImage image) {
+        return analyze(image, MIN_MARKS_SINGLE_LINE);
+    }
+
+    /** Ink test for one result cell embedded in an otherwise readable text row. */
+    static Result analyzeInlineValue(PDImage image) {
+        return analyze(image, MIN_MARKS_INLINE_VALUE, MIN_INLINE_WIDTH_PX, MIN_INLINE_HEIGHT_PX);
+    }
+
+    static Result analyzeInlineValue(BufferedImage img) {
+        return analyze(img, MIN_MARKS_INLINE_VALUE, MIN_INLINE_WIDTH_PX, MIN_INLINE_HEIGHT_PX);
+    }
+
+    private static Result analyze(PDImage image, int minMarksSingleLine) {
+        return analyze(image, minMarksSingleLine, MIN_WIDTH_PX, MIN_HEIGHT_PX);
+    }
+
+    private static Result analyze(PDImage image, int minMarksSingleLine, int minWidthPx, int minHeightPx) {
         try {
             if (image.isStencil()) {
-                return new Result(true, -1, "stencil_mask");
+                return Result.withoutInk(true, -1, "stencil_mask");
             }
             int w = image.getWidth();
             int h = image.getHeight();
-            if (w < MIN_WIDTH_PX || h < MIN_HEIGHT_PX) {
-                return new Result(false, 0, "too_small");
+            if (w < minWidthPx || h < minHeightPx) {
+                return Result.withoutInk(false, 0, "too_small");
             }
             int sub = Math.max(1, (int) Math.ceil(Math.max(w, h) / (double) MAX_SIDE));
             BufferedImage img = image.getImage(null, sub);
             if (img == null) {
-                return new Result(true, -1, "undecodable");
+                return Result.withoutInk(true, -1, "undecodable");
             }
-            return analyze(img);
+            return analyze(img, minMarksSingleLine, minWidthPx, minHeightPx);
         } catch (Exception | OutOfMemoryError e) {
-            return new Result(true, -1, "undecodable");
+            return Result.withoutInk(true, -1, "undecodable");
         }
     }
 
     static Result analyze(BufferedImage img) {
+        return analyze(img, MIN_MARKS_SINGLE_LINE);
+    }
+
+    private static Result analyze(BufferedImage img, int minMarksSingleLine) {
+        return analyze(img, minMarksSingleLine, MIN_WIDTH_PX, MIN_HEIGHT_PX);
+    }
+
+    private static Result analyze(BufferedImage img, int minMarksSingleLine, int minWidthPx, int minHeightPx) {
         int w = img.getWidth();
         int h = img.getHeight();
-        if (w < MIN_WIDTH_PX || h < MIN_HEIGHT_PX) {
-            return new Result(false, 0, "too_small");
+        if (w < minWidthPx || h < minHeightPx) {
+            return Result.withoutInk(false, 0, "too_small");
         }
         boolean[] dark = new boolean[w * h];
         long darkCount = 0;
@@ -87,10 +136,10 @@ final class RasterTextDetector {
             }
         }
         if (darkCount < 30 || darkCount < 0.0005 * w * h) {
-            return new Result(false, 0, "no_dark_ink");
+            return Result.withoutInk(false, 0, "no_dark_ink");
         }
         if (colorCount > 2 * darkCount) {
-            return new Result(false, 0, "colored_ink");
+            return Result.withoutInk(false, 0, "colored_ink");
         }
 
         // Remove long rules (table grid / underlines) so they do not merge or fake text lines.
@@ -138,8 +187,27 @@ final class RasterTextDetector {
                 lines++;
             }
         }
-        boolean textLike = lines >= 2 || bestMarks >= MIN_MARKS_SINGLE_LINE;
-        return new Result(textLike, lines, textLike ? "text_lines" : "no_text_lines");
+        boolean textLike = lines >= 2 || bestMarks >= minMarksSingleLine;
+        int minX = w, minY = h, maxX = -1, maxY = -1;
+        for (int yy = 0; yy < h; yy++) {
+            if (ruleRow[yy]) {
+                continue;
+            }
+            for (int xx = 0; xx < w; xx++) {
+                if (ruleCol[xx] || !dark[yy * w + xx]) {
+                    continue;
+                }
+                if (xx < minX) minX = xx;
+                if (xx > maxX) maxX = xx;
+                if (yy < minY) minY = yy;
+                if (yy > maxY) maxY = yy;
+            }
+        }
+        if (maxX < minX || maxY < minY) {
+            return Result.withoutInk(textLike, lines, textLike ? "text_lines" : "no_text_lines");
+        }
+        return new Result(textLike, lines, textLike ? "text_lines" : "no_text_lines",
+                minX / (float) w, minY / (float) h, (maxX + 1) / (float) w, (maxY + 1) / (float) h);
     }
 
     /** Number of separate ink marks (character/word blobs) along a horizontal band. */
