@@ -3,7 +3,7 @@
 A modular Java library containing various utilities and helper classes for backend development.
 
 This project uses:
-- **Java**: OpenJDK 23 (Docker image: `openjdk:23-jdk`)
+- **Java**: OpenJDK 25 LTS (bytecode `--release` 21; builds also work on JDK 21)
 - **Build system**: Maven
 
 ---
@@ -71,7 +71,7 @@ Full dependency list is available in the [`pom.xml`](./pom.xml).
 
 ## 🏗 Build
 
-To build the project, make sure you have Maven and JDK 23 installed, then run:
+To build the project, make sure you have Maven and JDK 25 (or JDK 21) installed, then run:
 
 ```bash
 mvn clean install
@@ -94,5 +94,5 @@ Created by avpuser
 
 ## 🧰 Requirements
 
-	•	Java 23 (OpenJDK)
+	•	Java 25 LTS (OpenJDK / Temurin); bytecode target 21
 	•	Maven 3.8+
