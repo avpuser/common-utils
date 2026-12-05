@@ -459,6 +459,17 @@ public class CommonDao<T extends DbEntity> {
     public List<T> findWithBsonFilterAndSort(int limit, int skip,
                                              Bson filter,
                                              Map<String, Boolean> sortFields) {
+        return findWithBsonFilterAndSort(limit, skip, filter, sortFields, null);
+    }
+
+    /**
+     * Same as {@link #findWithBsonFilterAndSort(int, int, Bson, Map)} with optional server-side
+     * {@code maxTimeMS}. Null / non-positive {@code maxTimeMs} means no limit (unchanged default).
+     */
+    public List<T> findWithBsonFilterAndSort(int limit, int skip,
+                                             Bson filter,
+                                             Map<String, Boolean> sortFields,
+                                             Long maxTimeMs) {
         // 1. Validate limit
         if (limit <= 0) {
             throw new IllegalArgumentException("Limit must be > 0");
@@ -479,13 +490,17 @@ public class CommonDao<T extends DbEntity> {
             sort = Sorts.orderBy(sortList);
         }
 
-        String details = String.format("limit=%d, skip=%d, filter=%s, sortFields=%s", limit, skip, finalFilter, sortFields);
+        String details = String.format("limit=%d, skip=%d, filter=%s, sortFields=%s, maxTimeMs=%s",
+                limit, skip, finalFilter, sortFields, maxTimeMs);
         final Bson sortForQuery = sort;
         return executeMeasuredQuery("findWithBsonFilterAndSort", details, () -> {
             // 4. Build query
             var baseQuery = mongoCollection.find(finalFilter)
                     .limit(limit)
                     .skip(skip);
+            if (maxTimeMs != null && maxTimeMs > 0) {
+                baseQuery = baseQuery.maxTime(maxTimeMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
             var fetchQuery = sortForQuery != null ? baseQuery.sort(sortForQuery) : baseQuery;
 
             // 5. Fetch results
@@ -553,10 +568,24 @@ public class CommonDao<T extends DbEntity> {
      * @return Count of documents matching the filter.
      */
     public long countWithBsonFilter(Bson filter) {
+        return countWithBsonFilter(filter, null);
+    }
+
+    /**
+     * Same as {@link #countWithBsonFilter(Bson)} with optional server-side {@code maxTimeMS}.
+     * Null / non-positive {@code maxTimeMs} means no limit (unchanged default).
+     */
+    public long countWithBsonFilter(Bson filter, Long maxTimeMs) {
         Bson finalFilter = (filter != null) ? filter : Filters.empty();
-        String details = "filter=" + finalFilter;
-        return executeMeasuredQuery("countWithBsonFilter", details, () ->
-                mongoCollection.countDocuments(finalFilter));
+        String details = "filter=" + finalFilter + ", maxTimeMs=" + maxTimeMs;
+        return executeMeasuredQuery("countWithBsonFilter", details, () -> {
+            if (maxTimeMs != null && maxTimeMs > 0) {
+                com.mongodb.client.model.CountOptions options = new com.mongodb.client.model.CountOptions()
+                        .maxTime(maxTimeMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                return mongoCollection.countDocuments(finalFilter, options);
+            }
+            return mongoCollection.countDocuments(finalFilter);
+        });
     }
 
     /**

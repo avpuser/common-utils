@@ -109,7 +109,15 @@ public abstract class CommonManager<T extends DbEntity> {
     }
 
     public List<T> findWithBsonFilterAndSort(int limit, int skip, org.bson.conversions.Bson filter, Map<String, Boolean> sortFields) {
-        return dao.findWithBsonFilterAndSort(limit, skip, filter, sortFields);
+        return dao.findWithBsonFilterAndSort(limit, skip, filter, sortFields, null);
+    }
+
+    /**
+     * Optional server-side {@code maxTimeMS}. Null / non-positive means no limit.
+     */
+    public List<T> findWithBsonFilterAndSort(int limit, int skip, org.bson.conversions.Bson filter,
+                                             Map<String, Boolean> sortFields, Long maxTimeMs) {
+        return dao.findWithBsonFilterAndSort(limit, skip, filter, sortFields, maxTimeMs);
     }
 
     /**
@@ -126,7 +134,14 @@ public abstract class CommonManager<T extends DbEntity> {
     }
 
     public long countWithBsonFilter(org.bson.conversions.Bson filter) {
-        return dao.countWithBsonFilter(filter);
+        return dao.countWithBsonFilter(filter, null);
+    }
+
+    /**
+     * Optional server-side {@code maxTimeMS}. Null / non-positive means no limit.
+     */
+    public long countWithBsonFilter(org.bson.conversions.Bson filter, Long maxTimeMs) {
+        return dao.countWithBsonFilter(filter, maxTimeMs);
     }
 
     /**
