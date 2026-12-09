@@ -62,11 +62,7 @@ public class ChatCompletionApiClient implements AIApi {
         int promptLen = (userPrompt != null ? userPrompt.length() : 0) + (systemPrompt != null ? systemPrompt.length() : 0);
         logger.info("LLM call: provider={}, model={}, promptLength={}", aiProvider.name(), model.getModelName(), promptLen);
 
-        List<Map<String, Object>> messages = AiApiUtils.createMessages(userPrompt, systemPrompt);
-
-        Map<String, Object> requestBody = new HashMap<>();
-        requestBody.put("model", model.getModelName());
-        requestBody.put("messages", messages);
+        Map<String, Object> requestBody = buildRequestBody(userPrompt, systemPrompt, model);
 
         String jsonRequestBody;
         try {
@@ -102,6 +98,18 @@ public class ChatCompletionApiClient implements AIApi {
             recordAttempt(model, AiMetricsTags.RESULT_ERROR, AiMetricsTags.errorType(e.getErrorType()));
             throw e;
         }
+    }
+
+    /**
+     * Builds the chat-completions JSON body, including model-specific parameters when required.
+     */
+    public static Map<String, Object> buildRequestBody(String userPrompt, String systemPrompt, AIModel model) {
+        List<Map<String, Object>> messages = AiApiUtils.createMessages(userPrompt, systemPrompt);
+        Map<String, Object> requestBody = new HashMap<>();
+        requestBody.put("model", model.getModelName());
+        requestBody.put("messages", messages);
+        model.applyRequestParameters(requestBody);
+        return requestBody;
     }
 
     private void recordAttempt(AIModel model, String result, String errorType) {

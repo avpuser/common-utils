@@ -40,7 +40,7 @@ public class AiCostCalculatorTest {
     @Test
     public void testCalculateCost_withInputTokensOnly() {
         // Given: 1000 input tokens, no output/reasoning tokens
-        // GPT_4O_MINI: input $0.15/1M, output $0.60/1M
+        // GPT_4O_MINI (legacy): input $0.15/1M, output $0.60/1M
         // Expected: (1000 * 0.15 / 1M) + 0 = 0.00015
         AiResponse response = new AiResponse(
                 "test response",
@@ -57,6 +57,42 @@ public class AiCostCalculatorTest {
 
         assertNotNull(cost);
         assertEquals(new BigDecimal("0.00015"), cost);
+    }
+
+    @Test
+    public void testCalculateCost_gpt6Luna() {
+        // 1_000_000 input + 1_000_000 output at $0.10 / $0.50
+        AiResponse response = new AiResponse(
+                "test response",
+                AIModel.GPT_6_LUNA,
+                1_000_000,
+                1_000_000,
+                0,
+                null,
+                null,
+                null
+        );
+
+        BigDecimal cost = AiCostCalculator.calculateCost(response);
+        assertEquals(0, new BigDecimal("0.6").compareTo(cost));
+    }
+
+    @Test
+    public void testCalculateCost_deepseekFlashPeakRates() {
+        // 1_000_000 input + 1_000_000 output at $0.30 / $1.20
+        AiResponse response = new AiResponse(
+                "test response",
+                AIModel.DEEPSEEK_FLASH,
+                1_000_000,
+                1_000_000,
+                0,
+                null,
+                null,
+                null
+        );
+
+        BigDecimal cost = AiCostCalculator.calculateCost(response);
+        assertEquals(0, new BigDecimal("1.5").compareTo(cost));
     }
 
     @Test

@@ -80,7 +80,7 @@ public class OpenAIApi implements AIApi {
             throw new IllegalArgumentException("Prompt must not be blank");
         }
 
-        AIModel model = AIModel.GPT_4O_MINI;
+        AIModel model = AIModel.GPT_6_LUNA;
         logger.info("OpenAI vision exec: model={}, mimeType={}, promptLength={}",
                 model.getModelName(), mimeType, prompt.length());
 
@@ -103,22 +103,22 @@ public class OpenAIApi implements AIApi {
         }
     }
 
-    private String buildVisionRequest(byte[] fileBytes, String mimeType, String prompt, AIModel model) {
+    public static String buildVisionRequest(byte[] fileBytes, String mimeType, String prompt, AIModel model) {
         String base64 = Base64.getEncoder().encodeToString(fileBytes);
         String dataUrl = "data:" + mimeType + ";base64," + base64;
 
-        Map<String, Object> body = Map.of(
-                "model", model.getModelName(),
-                "messages", List.of(
-                        Map.of(
-                                "role", "user",
-                                "content", List.of(
-                                        Map.of("type", "text", "text", prompt),
-                                        Map.of("type", "image_url", "image_url", Map.of("url", dataUrl))
-                                )
+        Map<String, Object> body = new java.util.HashMap<>();
+        body.put("model", model.getModelName());
+        body.put("messages", List.of(
+                Map.of(
+                        "role", "user",
+                        "content", List.of(
+                                Map.of("type", "text", "text", prompt),
+                                Map.of("type", "image_url", "image_url", Map.of("url", dataUrl))
                         )
                 )
-        );
+        ));
+        model.applyRequestParameters(body);
 
         try {
             return mapper.writeValueAsString(body);
