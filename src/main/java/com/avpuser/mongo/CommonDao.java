@@ -197,13 +197,21 @@ public class CommonDao<T extends DbEntity> {
                     ". Possibly modified concurrently. Expected version: " + oldVersion);
         }
 
+        // Inserts store version 0, so a versioned miss is not proof that the field is absent.
+        // Replace a legacy document only while version is still missing.
         result = tryFallbackUpdateForLegacyEntity(id, entity);
-        if (result.getModifiedCount() == 0) {
-            throw new EntityNotFoundException("No " + dbEntityName + " with id: " + id);
+        if (result.getModifiedCount() > 0) {
+            logger.warn("Fallback used for entity without version: " + id);
+            logSuccess(id);
+            return;
         }
 
-        logger.warn("Fallback used for entity without version: " + id);
-        logSuccess(id);
+        // The atomic fallback missed. Classify the failure without using this read as a write guard.
+        if (findById(id).isEmpty()) {
+            throw new EntityNotFoundException("No " + dbEntityName + " with id: " + id);
+        }
+        throw new VersionConflictException("Version conflict for " + dbEntityName + " with id: " + id +
+                ". Possibly modified concurrently. Expected version: " + oldVersion);
     }
 
     private UpdateResult tryVersionedUpdate(String id, long version, T entity) {
@@ -217,13 +225,15 @@ public class CommonDao<T extends DbEntity> {
     }
 
     /**
-     * Attempts to update the entity using only the ID filter, without version check.
-     * This fallback is used for legacy entities that do not have a version field in the database.
-     * Should be used cautiously, as it may overwrite concurrent changes.
+     * Replaces a legacy document only when {@code version} is still absent.
+     * The filter is atomic, so a concurrent writer that already stored a version cannot be overwritten.
      */
     private UpdateResult tryFallbackUpdateForLegacyEntity(String id, T entity) {
         return mongoCollection.replaceOne(
-                Filters.eq("_id", id),
+                Filters.and(
+                        Filters.eq("_id", id),
+                        Filters.exists("version", false)
+                ),
                 entity
         );
     }

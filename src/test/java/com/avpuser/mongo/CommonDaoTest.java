@@ -692,25 +692,23 @@ class CommonDaoTest {
         entity.setVersion(0); // версия 0 — старый объект
         entity.setCreatedAt(testTime.minusSeconds(3600));
 
-        // Первый вызов — по версии (не сработает)
+        // First replaceOne uses the versioned optimistic-lock filter.
         UpdateResult versionedResult = mock(UpdateResult.class);
         when(versionedResult.getModifiedCount()).thenReturn(0L);
 
-        // Второй вызов — fallback (по _id)
+        // Second replaceOne is the legacy fallback and must require a missing version field.
         UpdateResult fallbackResult = mock(UpdateResult.class);
-        when(fallbackResult.getModifiedCount()).thenReturn(1L); // fallback успешен
+        when(fallbackResult.getModifiedCount()).thenReturn(1L);
 
         when(mongoCollection.findOneById("test-id")).thenReturn(entity);
 
-        // Первый replaceOne — должен содержать "version" в фильтре
         when(mongoCollection.replaceOne(
-                argThat(bson -> bson != null && bson.toBsonDocument().toJson().contains("version")),
+                argThat(CommonDaoTest::isVersionedFilter),
                 eq(entity))
         ).thenReturn(versionedResult);
 
-        // Fallback — без условия по version
         when(mongoCollection.replaceOne(
-                argThat(bson -> bson != null && !bson.toBsonDocument().toJson().contains("version")),
+                argThat(CommonDaoTest::isLegacyFallbackFilter),
                 eq(entity))
         ).thenReturn(fallbackResult);
 
@@ -737,25 +735,81 @@ class CommonDaoTest {
         when(versionedResult.getModifiedCount()).thenReturn(0L);
 
         UpdateResult fallbackResult = mock(UpdateResult.class);
-        when(fallbackResult.getModifiedCount()).thenReturn(0L); // fallback тоже не сработал
+        when(fallbackResult.getModifiedCount()).thenReturn(0L);
 
-        when(mongoCollection.findOneById("test-id")).thenReturn(entity);
+        // Pre-update check sees the document. After the atomic fallback misses, the document is gone.
+        when(mongoCollection.findOneById("test-id")).thenReturn(entity, (TestEntity) null);
 
         when(mongoCollection.replaceOne(
-                argThat(bson -> bson != null && bson.toBsonDocument().toJson().contains("version")),
+                argThat(CommonDaoTest::isVersionedFilter),
                 eq(entity))
         ).thenReturn(versionedResult);
 
         when(mongoCollection.replaceOne(
-                argThat(bson -> bson != null && !bson.toBsonDocument().toJson().contains("version")),
+                argThat(CommonDaoTest::isLegacyFallbackFilter),
                 eq(entity))
         ).thenReturn(fallbackResult);
 
-        // Act & Assert
         EntityNotFoundException exception = assertThrows(EntityNotFoundException.class, () -> dao.update(entity));
         assertTrue(exception.getMessage().contains("test-id"));
 
         verify(mongoCollection, times(2)).replaceOne(any(Bson.class), eq(entity));
+    }
+
+    @Test
+    void testUpdate_VersionZeroLostRace_ThrowsConflict() {
+        TestEntity entity = new TestEntity("test-id", "Stale Name");
+        entity.setVersion(0);
+        entity.setCreatedAt(testTime.minusSeconds(3600));
+
+        TestEntity storedAfterConcurrentWrite = new TestEntity("test-id", "Winner Name");
+        storedAfterConcurrentWrite.setVersion(1);
+
+        UpdateResult missed = mock(UpdateResult.class);
+        when(missed.getModifiedCount()).thenReturn(0L);
+        when(mongoCollection.findOneById("test-id")).thenReturn(entity, storedAfterConcurrentWrite);
+        when(mongoCollection.replaceOne(any(Bson.class), eq(entity))).thenReturn(missed);
+
+        VersionConflictException exception = assertThrows(VersionConflictException.class, () -> dao.update(entity));
+        assertTrue(exception.getMessage().contains("Version conflict"));
+        assertTrue(exception.getMessage().contains("test-id"));
+        verify(mongoCollection, times(2)).replaceOne(any(Bson.class), eq(entity));
+    }
+
+    @Test
+    void testUpdate_LegacyConcurrentMiss_ThrowsConflict() {
+        TestEntity entity = new TestEntity("test-id", "Stale Legacy");
+        entity.setVersion(0);
+        entity.setCreatedAt(testTime.minusSeconds(3600));
+
+        TestEntity storedAfterConcurrentWrite = new TestEntity("test-id", "Winner Legacy");
+        storedAfterConcurrentWrite.setVersion(1);
+
+        UpdateResult missed = mock(UpdateResult.class);
+        when(missed.getModifiedCount()).thenReturn(0L);
+        when(mongoCollection.findOneById("test-id")).thenReturn(entity, storedAfterConcurrentWrite);
+        when(mongoCollection.replaceOne(argThat(CommonDaoTest::isVersionedFilter), eq(entity))).thenReturn(missed);
+        when(mongoCollection.replaceOne(argThat(CommonDaoTest::isLegacyFallbackFilter), eq(entity))).thenReturn(missed);
+
+        VersionConflictException exception = assertThrows(VersionConflictException.class, () -> dao.update(entity));
+        assertTrue(exception.getMessage().contains("Version conflict"));
+        verify(mongoCollection).replaceOne(argThat(CommonDaoTest::isLegacyFallbackFilter), eq(entity));
+    }
+
+    private static boolean isVersionedFilter(Bson bson) {
+        if (bson == null) {
+            return false;
+        }
+        String json = bson.toBsonDocument().toJson();
+        return json.contains("version") && !json.contains("$exists");
+    }
+
+    private static boolean isLegacyFallbackFilter(Bson bson) {
+        if (bson == null) {
+            return false;
+        }
+        String json = bson.toBsonDocument().toJson();
+        return json.contains("version") && json.contains("$exists");
     }
 
     @Test
