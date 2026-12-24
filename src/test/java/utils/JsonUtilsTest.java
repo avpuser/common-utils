@@ -71,4 +71,31 @@ public class JsonUtilsTest {
         String escaped = JsonUtils.escapeJson(input);
         Assertions.assertEquals("Hello \\\"World\\\"\\n", escaped);
     }
+
+    @Test
+    public void runtimeJackson2Databind_isPatchedAtLeast_2_21_10() {
+        String version = com.fasterxml.jackson.databind.ObjectMapper.class.getPackage().getImplementationVersion();
+        Assertions.assertNotNull(version, "Jackson 2 ObjectMapper implementation version");
+        Assertions.assertTrue(isVersionAtLeast(version, 2, 21, 10),
+                "common-utils Jackson 2 databind must be a patched 2.21.10+ version, got " + version);
+        Assertions.assertEquals("com.fasterxml.jackson.databind.ObjectMapper",
+                com.fasterxml.jackson.databind.ObjectMapper.class.getName());
+    }
+
+    private static boolean isVersionAtLeast(String version, int major, int minor, int patch) {
+        String[] parts = version.split("[^0-9]+");
+        if (parts.length < 3) {
+            return false;
+        }
+        int actualMajor = Integer.parseInt(parts[0]);
+        int actualMinor = Integer.parseInt(parts[1]);
+        int actualPatch = Integer.parseInt(parts[2]);
+        if (actualMajor != major) {
+            return actualMajor > major;
+        }
+        if (actualMinor != minor) {
+            return actualMinor > minor;
+        }
+        return actualPatch >= patch;
+    }
 }
